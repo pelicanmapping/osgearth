@@ -31,7 +31,43 @@ using namespace osgEarth;
 namespace
 {
     const char CACHE_MAGIC[4] = { 'O', 'E', 'C', 'M' };
-    const std::uint32_t CACHE_VERSION = 3u;
+    const std::uint32_t CACHE_VERSION = 4u;
+
+#ifdef OE_HAVE_CLUSTERLOD
+    //! Whether triangles form a closed surface with consistent winding: every directed edge
+    //! (a, b) is matched, as often as it occurs, by an edge (b, a). Vertices are compared by
+    //! canonical position, so seams in normals or texture coordinates do not open the surface.
+    //! Seen from outside, the back faces of such a surface hide behind its front faces.
+    bool isClosed(const GLuint* indices, std::size_t count, const std::vector<unsigned>& canonical)
+    {
+        std::vector<std::uint64_t> edges;
+        edges.reserve(count);
+        for (std::size_t t = 0; t + 2 < count; t += 3)
+        {
+            const unsigned v[3] = { canonical[indices[t]], canonical[indices[t + 1]], canonical[indices[t + 2]] };
+            if (v[0] == v[1] || v[1] == v[2] || v[2] == v[0])
+                continue; // collapsed by welding; it covers nothing
+            for (int k = 0; k < 3; ++k)
+                edges.push_back((std::uint64_t(v[k]) << 32) | v[(k + 1) % 3]);
+        }
+        if (edges.empty())
+            return false;
+
+        std::sort(edges.begin(), edges.end());
+        for (std::size_t i = 0; i < edges.size(); )
+        {
+            std::size_t j = i + 1;
+            while (j < edges.size() && edges[j] == edges[i])
+                ++j;
+            const std::uint64_t reverse = (edges[i] << 32) | (edges[i] >> 32);
+            const auto match = std::equal_range(edges.begin(), edges.end(), reverse);
+            if (std::size_t(match.second - match.first) != j - i)
+                return false;
+            i = j;
+        }
+        return true;
+    }
+#endif
 
     //! Pack a unit vector as signed normalized 10:10:10:2, the layout of GL_INT_2_10_10_10_REV.
     GLuint packNormal(const osg::Vec3f& n)
@@ -214,6 +250,7 @@ ClusterMesh::create(osg::Node* node, ChonkFactory& factory, const std::string& c
             if (material->index == entry.first)
                 section.material = material;
         section.alphaTested = chonk->_alphaMaterials.count(entry.first) > 0;
+        section.twoSided = chonk->_twoSidedMaterials.count(entry.first) > 0;
         section.linearColor = chonk->_vbo_store[entry.second.front()].color_is_linear != 0;
         sections.push_back(section);
         indices.insert(indices.end(), entry.second.begin(), entry.second.end());
@@ -277,15 +314,26 @@ ClusterMesh::buildClusters(std::vector<Vertex> vertices, const std::vector<GLuin
     const std::size_t maxTriangles = std::max(8u, std::min(256u, options.maxTrianglesPerCluster));
     _numSourceTriangles = 0u;
 
+    // One index per distinct position, ignoring the seams that normals and texture
+    // coordinates split.
+    std::vector<unsigned> canonical(vertices.size());
+    meshopt_generatePositionRemap(canonical.data(), vertices[0].position.ptr(), vertices.size(), sizeof(Vertex));
+
+    // A double-sided section whose surface is closed may still cull back faces; see FLAG_CLOSED.
+    std::vector<bool> closed(sections.size(), false);
+    for (std::size_t s = 0; s < sections.size(); ++s)
+    {
+        const std::size_t count = sections[s].indexCount - sections[s].indexCount % 3u;
+        if (count > 0u && std::size_t(sections[s].firstIndex) + count <= indices.size())
+            closed[s] = isClosed(&indices[sections[s].firstIndex], count, canonical);
+    }
+
     // Each section is simplified on its own and picks its level of detail on its own, so
     // an edge where two sections meet would open into a crack. Pin every position that
     // more than one section uses; those vertices then survive unchanged at every level.
     std::vector<unsigned char> sectionLocks;
     if (sections.size() > 1u)
     {
-        std::vector<unsigned> canonical(vertices.size());
-        meshopt_generatePositionRemap(canonical.data(), vertices[0].position.ptr(), vertices.size(), sizeof(Vertex));
-
         const unsigned UNUSED = ~0u, SHARED = ~0u - 1u;
         std::vector<unsigned> owner(vertices.size(), UNUSED);
         for (std::size_t s = 0; s < sections.size(); ++s)
@@ -378,6 +426,7 @@ ClusterMesh::buildClusters(std::vector<Vertex> vertices, const std::vector<GLuin
         c.lodParent = sphere(groups[p.group]);
         c.parentError = std::min(groups[p.group].error, ROOT_ERROR);
         c.material = p.section;
+        c.flags = closed[p.section] ? FLAG_CLOSED : 0u;
     }
 
     // Coarsest first: a renderer can then bound the clusters worth testing for an
@@ -433,8 +482,14 @@ ClusterMesh::bindSections(const std::vector<Section>& sections)
     {
         const auto& section = sections[cluster.material];
         cluster.material = section.material ? GLuint(section.material->index) : NO_MATERIAL;
-        cluster.flags = (section.alphaTested ? FLAG_ALPHA_TESTED : 0u) | (section.linearColor ? FLAG_LINEAR_COLOR : 0u);
-        _hasAlphaTest = _hasAlphaTest || section.alphaTested;
+        // The opaque pass culls back faces, so double-sided geometry goes to the two-sided
+        // pass, unless its surface is closed and the back faces could never show. With an
+        // opaque albedo the two-sided pass's alpha test never discards.
+        const GLuint closedFlag = cluster.flags & FLAG_CLOSED;
+        const bool twoSidedPass = section.alphaTested || (section.twoSided && !closedFlag);
+        cluster.flags = closedFlag | (twoSidedPass ? FLAG_ALPHA_TESTED : 0u) |
+            (section.linearColor ? FLAG_LINEAR_COLOR : 0u);
+        _hasAlphaTest = _hasAlphaTest || twoSidedPass;
     }
     for (const auto& section : sections)
         if (section.material)

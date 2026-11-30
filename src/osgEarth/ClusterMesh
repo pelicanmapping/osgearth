@@ -48,11 +48,16 @@ namespace osgEarth
             osg::Vec4ub color = osg::Vec4ub(255, 255, 255, 255);
         };
 
-        //! Cluster::flags value for a material that can fail the alpha test.
+        //! Cluster::flags value for clusters that the two-sided, alpha-tested pass draws:
+        //! materials that can fail the alpha test, and double-sided ones (Section::twoSided).
         static constexpr GLuint FLAG_ALPHA_TESTED = 1u;
         //! Cluster::flags value for geometry whose albedo texture decodes sRGB on sampling,
         //! so the shaded color must be encoded back to sRGB for the rest of the pipeline.
         static constexpr GLuint FLAG_LINEAR_COLOR = 2u;
+        //! Cluster::flags value, set when the hierarchy is built, for a section whose source
+        //! triangles form a closed surface with consistent winding. Its back faces cannot be
+        //! seen from outside, so a double-sided section with this flag is drawn one-sided.
+        static constexpr GLuint FLAG_CLOSED = 4u;
 
         //! Cluster::material value for geometry without a material: no textures are sampled.
         static constexpr GLuint NO_MATERIAL = ~0u;
@@ -85,6 +90,8 @@ namespace osgEarth
             unsigned indexCount = 0u;
             ChonkMaterial::Ptr material; // may be empty for untextured geometry
             bool alphaTested = false;
+            bool twoSided = false;    // draw back faces too, as for a glTF doubleSided material,
+                                      // unless the section is closed (FLAG_CLOSED)
             bool linearColor = false; // see FLAG_LINEAR_COLOR
         };
 
@@ -132,7 +139,7 @@ namespace osgEarth
 
         //! Triangle count of the full-detail source mesh.
         unsigned numSourceTriangles() const { return _numSourceTriangles; }
-        //! Whether any cluster uses an alpha-tested material.
+        //! Whether any cluster needs the two-sided, alpha-tested pass (FLAG_ALPHA_TESTED).
         bool hasAlphaTest() const { return _hasAlphaTest; }
 
         //! Appends the indices (into clusters()) of the cut for a uniform error budget in

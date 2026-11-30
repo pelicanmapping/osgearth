@@ -124,6 +124,9 @@ namespace osgEarth
         osg::BoundingBoxf _box;
         // Material IDs whose albedo can contain texels below full alpha.
         std::unordered_set<GLushort> _alphaMaterials;
+        // Material IDs of geometry whose state turns face culling off, such as glTF
+        // doubleSided materials. Renderers that cull back faces should draw these two-sided.
+        std::unordered_set<GLushort> _twoSidedMaterials;
 
         // Customed draw command
         using DrawCommand = DrawElementsIndirectBindlessCommandNV;

@@ -447,6 +447,23 @@ namespace
             _alphaStack.pop();
         }
 
+        // Whether the geometry being visited draws back faces: the nearest stateset on the
+        // node path, the geometry's own included, that sets GL_CULL_FACE turns it off.
+        // OVERRIDE and PROTECTED flags are not modeled.
+        bool cullFaceOff() const
+        {
+            const osg::NodePath& path = getNodePath();
+            for (auto node = path.rbegin(); node != path.rend(); ++node)
+            {
+                const osg::StateSet* stateset = (*node)->getStateSet();
+                if (!stateset) continue;
+                auto cull = stateset->getModeList().find(GL_CULL_FACE);
+                if (cull != stateset->getModeList().end())
+                    return !(cull->second & osg::StateAttribute::ON);
+            }
+            return false;
+        }
+
         void apply(osg::Node& node)
         {
             bool pushed = pushStateSet(node.getStateSet());
@@ -508,6 +525,9 @@ namespace
                 const bool alphaMaterial = _alphaStack.top();
                 if (alphaMaterial)
                     chonk->_alphaMaterials.insert(material->index);
+                const bool twoSided = cullFaceOff();
+                if (twoSided)
+                    chonk->_twoSidedMaterials.insert(material->index);
                 std::unordered_map<GLshort, ChonkMaterial::Ptr> extendedVariants;
                 osg::Vec3f n;
                 const osg::Matrixd normalMatrix = osg::Matrixd::inverse(matrix);
@@ -600,6 +620,8 @@ namespace
                             retainMaterial(chonk, variant);
                             if (alphaMaterial) // same albedo as its base material
                                 chonk->_alphaMaterials.insert(variant->index);
+                            if (twoSided)
+                                chonk->_twoSidedMaterials.insert(variant->index);
                         }
                         v.material_index = variant->index;
                     }

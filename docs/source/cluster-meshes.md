@@ -192,7 +192,9 @@ the counters.
 ## Limits
 
 - Alpha-tested materials draw two-sided with a hard cutoff. Blended transparency is not
-  supported.
+  supported. Geometry whose state turns face culling off, such as a glTF material marked
+  `doubleSided`, also draws two-sided, unless its triangles form a closed surface whose back
+  faces cannot be seen. A sealed scanned rock then keeps the cheaper one-sided pass.
 - Meshes do not animate. Skins and morph targets are ignored.
 - The geometry of every mesh stays in GPU memory. The node does not stream geometry.
   Instances page in and out only when you add them in batches.

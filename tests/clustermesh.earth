@@ -1,9 +1,9 @@
 <!--
 osgEarth Sample - Cluster LOD meshes (Nanite-style)
 
-Scatters Quixel Megascans rocks and plants over the terrain with the Prestige
-ClusterMeshLayer. Every instance is a multi-million-triangle scan (rocks) or a
-dense alpha-tested plant; the GPU picks the detail of each cluster each frame.
+Scatters Poly Haven rocks and plants over the terrain with the Prestige
+ClusterMeshLayer. The rocks are photo scans of up to 770,000 triangles each, and
+the plants are alpha-tested. The GPU picks the detail of each cluster each frame.
 
 Run with the bindless OpenGL 4.6 path:
 
@@ -12,10 +12,10 @@ Run with the bindless OpenGL 4.6 path:
 Open Prestige > Cluster Meshes for the controls and the GPU counters. Add
 - -shadows for cast shadows.
 
-The models are not in the repository. ../data/megascans/README.md says how to
-download and prepare them. Loading them takes about 10 seconds. A model without
-its .oecm cache file is converted first, which adds a few seconds per million
-triangles.
+The models are not in the repository. Download them with
+../data/polyhaven/fetch.py, as ../data/polyhaven/README.md describes. A model
+without its .oecm cache file is converted first, which adds a few seconds per
+million triangles.
 -->
 <map name="Cluster meshes" xmlns:prestige="osgEarthPrestige">
 
@@ -46,18 +46,18 @@ triangles.
              level_offset: use tiles this many levels finer than "level". Each step halves the
              tile size and the range, so small dense models exist only near the camera. -->
         <models>
-            <model url="../data/megascans/mossy_forest_boulder/mossy_forest_boulder_4k.glb"
-                   density="12" min_scale="1.0" max_scale="1.6" sink="0.2" tilt="12" clumping="0.7" patch_size="90"/>
-            <model url="../data/megascans/icelandic_rock_formation/icelandic_rock_formation_4k.glb"
-                   density="16" min_scale="1.0" max_scale="2.0" sink="0.15" tilt="10" clumping="0.7" patch_size="70"/>
-            <model url="../data/megascans/canyon_sandstone_boulder/canyon_sandstone_boulder_4k.glb"
-                   density="60" min_scale="1.0" max_scale="1.2" sink="0.2" tilt="25" clumping="0.6" patch_size="50"/>
-            <model url="../data/megascans/massive_nordic_coastal_cliff/massive_nordic_coastal_cliff_4k.glb"
-                   density="0.05" min_scale="1.0" max_scale="1.6" sink="0.25" tilt="0" clumping="0" patch_size="400"/>
-            <model url="../data/megascans/lady_fern/standard/lady_fern_2k.gltf" level_offset="2"
-                   density="2500" min_scale="0.6" max_scale="1.4" sink="0.03" tilt="5" clumping="0.6" patch_size="35"/>
-            <model url="../data/megascans/tundra_grass/standard/tundra_grass_2k.gltf" level_offset="2"
-                   density="25000" min_scale="0.8" max_scale="1.8" sink="0.03" tilt="5" clumping="0.4" patch_size="25"/>
+            <model url="../data/polyhaven/coast_rocks_05/coast_rocks_05_2k.gltf"
+                   density="12" min_scale="1.0" max_scale="1.8" sink="0.3" tilt="10" clumping="0.7" patch_size="90"/>
+            <model url="../data/polyhaven/namaqualand_boulder_02/namaqualand_boulder_02_2k.gltf"
+                   density="16" min_scale="1.0" max_scale="2.0" sink="0.15" tilt="15" clumping="0.7" patch_size="70"/>
+            <model url="../data/polyhaven/sand_rocks_small_01/sand_rocks_small_01_2k.gltf"
+                   density="40" min_scale="0.8" max_scale="1.4" sink="0.3" tilt="10" clumping="0.6" patch_size="50"/>
+            <model url="../data/polyhaven/rock_moss_set_01/rock_moss_set_01_2k.gltf"
+                   density="20" min_scale="1.0" max_scale="2.5" sink="0.2" tilt="20" clumping="0.6" patch_size="60"/>
+            <model url="../data/polyhaven/fern_02/fern_02_2k.gltf" level_offset="2"
+                   density="2500" min_scale="1.0" max_scale="2.0" sink="0.03" tilt="5" clumping="0.6" patch_size="35"/>
+            <model url="../data/polyhaven/grass_medium_01/grass_medium_01_2k.gltf" level_offset="2"
+                   density="25000" min_scale="1.5" max_scale="3.0" sink="0.03" tilt="5" clumping="0.4" patch_size="25"/>
         </models>
     </prestige:clustermesh>
 

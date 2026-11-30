@@ -1,0 +1,5 @@
+# The models are downloaded from Poly Haven by fetch.py; see README.md.
+*
+!.gitignore
+!README.md
+!fetch.py

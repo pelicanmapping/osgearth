@@ -1,0 +1,168 @@
+/* osgEarth
+ * Copyright 2026 Pelican Mapping
+ * MIT License
+ */
+#pragma once
+
+#include <osgEarth/Common>
+#include <osg/BoundingBox>
+#include <osg/Geometry>
+#include <osg/Matrixf>
+#include <osg/NodeVisitor>
+#include <memory>
+
+namespace osgEarth { namespace Util
+{
+    /**
+     * Answers triangle queries for a drawable that draws a few meshes at many placements,
+     * without ever expanding those placements into one large mesh.
+     *
+     * A drawable that renders with instancing still has to look like ordinary geometry to
+     * the rest of OpenSceneGraph: intersection visitors want to hit it, primitive functors
+     * want its triangles, and culling wants its bounds. Baking every placement into one
+     * osg::Geometry with one osg::KdTree does that, but costs memory and build time in
+     * proportion to placements x triangles. This class gives the same answers from what the
+     * drawable already holds, which is each mesh once and one matrix per placement.
+     *
+     * Intersections work with any osgUtil::Intersector and need no change at the call site.
+     * The owner forwards its accept(osg::NodeVisitor&) here. For an intersection visitor the
+     * proxy walks a bounding-sphere tree over the placements, letting the visitor's own
+     * intersector decide which branches to enter, and presents each surviving placement as
+     * a transform over its mesh. OSG then moves the intersector into mesh space and tests
+     * the mesh as it would any Geometry, using the mesh's KdTree. The tree costs about 20
+     * bytes per placement, and each mesh carries one KdTree however often it is placed.
+     *
+     * What a caller sees in a hit record:
+     *   - drawable is the placed mesh, and primitiveIndex and indexList refer to it.
+     *   - matrix is the full local-to-world matrix including the placement, so
+     *     getWorldIntersectPoint() and getWorldIntersectNormal() are correct.
+     *   - nodePath ends with the owner and then the mesh. The placement has no node of its
+     *     own, so a matrix recomputed from nodePath alone lacks the placement. Use matrix.
+     *
+     * Each mesh gets its KdTree when it is added, or earlier if the owner calls
+     * buildKdTree() where it makes the mesh, so no query pays for one. The placement tree
+     * is built by buildPlacementTree(), which an owner calls once it has every placement,
+     * or by a KdTreeBuilder visit, which osgEarth's SimplePager makes to every tile it
+     * loads. Only when neither has happened since the placements last changed does the
+     * first intersection build it.
+     *
+     * One parent defeats this. In OSG 3.6, IntersectionVisitor::apply(osg::Geode&) hands
+     * each child drawable straight to the intersector and never calls the drawable's
+     * accept(osg::NodeVisitor&). An owner that is a direct child of an osg::Geode is
+     * therefore intersected through accept(osg::PrimitiveFunctor&) below, which gives the
+     * right answer but tests every triangle of every placement. Parent the owner under an
+     * osg::Group or a transform instead. DrawInstanced::convertGraphToUseDrawInstanced()
+     * does that for the graphs it builds.
+     *
+     * Threading: any number of threads may query at once, including the first query. The
+     * owner must not call add(), clear() or dirty(), or move or free the placement
+     * matrices, while a query is running. That is the usual rule for editing a scene graph.
+     */
+    class OSGEARTH_EXPORT InstancedGeometryProxy
+    {
+    public:
+        /**
+         * Implemented by the drawable that owns a proxy. A visitor that reads triangles out
+         * of each osg::Geometry it meets cannot read an instanced drawable that way, because
+         * there is no single vertex array its indices could refer to. Such a visitor finds
+         * this interface with dynamic_cast and asks for the placements instead.
+         * osgEarth's TriangleVisitor does.
+         */
+        class OSGEARTH_EXPORT Owner
+        {
+        public:
+            //! Sends `nv` to every placement, each presented as an osg::Transform that parents
+            //! its mesh, a plain osg::Geometry. Call it from the visitor's apply() for the
+            //! owner, so that the owner is already on the node path. Returns false when the
+            //! owner has no placements, in which case it is to be read as ordinary geometry.
+            virtual bool traversePlacements(osg::NodeVisitor& nv) = 0;
+
+        protected:
+            virtual ~Owner();
+        };
+
+        InstancedGeometryProxy();
+        ~InstancedGeometryProxy();
+
+        // The proxy points into its owner's placement storage, so a copy would dangle.
+        InstancedGeometryProxy(const InstancedGeometryProxy&) = delete;
+        InstancedGeometryProxy& operator=(const InstancedGeometryProxy&) = delete;
+
+        //! Adds `count` placements of `mesh`.
+        //!
+        //! `mesh` is in its own local coordinates and must use an osg::Vec3Array for its
+        //! vertices; other meshes are ignored. It is never drawn. If it has no KdTree it is
+        //! given one here. It may be shared by any number of calls and proxies, in which
+        //! case compute its bounds and call buildKdTree() on it before sharing it.
+        //!
+        //! `matrices` points at the first placement matrix, mapping mesh coordinates to the
+        //! owner's local coordinates, and `stride` is the byte distance to the next one, so a
+        //! matrix embedded in a larger per-instance record can be used in place. The matrices
+        //! are not copied and must outlive the proxy or the next clear(). Only the affine part
+        //! is read: the last column is taken as (0,0,0,1), so a matrix carrying an encoded
+        //! object ID there works unchanged.
+        void add(osg::Geometry* mesh, const osg::Matrixf* matrices, unsigned count, unsigned stride = sizeof(osg::Matrixf));
+
+        //! Gives `mesh` a KdTree if it has none, from a clone of the osgDB registry's
+        //! KdTreeBuilder, and trims the tree's storage. Call it where a mesh is made, before
+        //! any other thread can see the mesh, so that the cost is paid while loading. Does
+        //! nothing when the registry has no builder; the mesh is then tested triangle by
+        //! triangle.
+        static void buildKdTree(osg::Geometry& mesh);
+
+        //! Builds the placement tree now, if the placements changed since it was last built.
+        //! Optional: call it after the last add() to keep that cost off the first
+        //! intersection.
+        void buildPlacementTree() const;
+
+        //! Removes all placements and frees the placement tree.
+        void clear();
+
+        //! Call after changing placement matrices in place. The tree is rebuilt on the next query.
+        void dirty();
+
+        //! True when there is nothing to query.
+        bool empty() const;
+
+        //! Total number of placements added.
+        unsigned getNumPlacements() const;
+
+        //! True for a visitor that accept(osg::NodeVisitor&, osg::Node&) must receive in place
+        //! of the owner's normal dispatch: an osgUtil::IntersectionVisitor or an
+        //! osg::KdTreeBuilder. False for every other visitor, at the cost of one type test
+        //! for a cull, update or event traversal.
+        static bool handles(osg::NodeVisitor& nv);
+
+        //! Call from the owner's accept(osg::NodeVisitor&), passing the owner, for a visitor
+        //! that handles() accepted. The owner must not dispatch that visitor any further.
+        //!
+        //! An intersection visitor is sent through every placement its intersector can reach.
+        //! A KdTreeBuilder builds the placement tree and goes no further. It must not reach
+        //! the owner as ordinary geometry, where it would index the owner's own arrays as if
+        //! they were the whole drawable.
+        void accept(osg::NodeVisitor& nv, osg::Node& owner) const;
+
+        //! Sends `nv` to every placement with no culling; see Owner::traversePlacements().
+        void traverse(osg::NodeVisitor& nv) const;
+
+        //! Sends every triangle of every placement to `functor`, in the owner's local
+        //! coordinates. One placement at a time goes through a scratch vertex buffer, so no
+        //! expanded copy is retained and a vertex pointer is valid only during the call it
+        //! arrives in.
+        void accept(osg::PrimitiveFunctor& functor) const;
+
+        //! As above for an index functor. Before each placement the functor is told its
+        //! vertex array through setVertexArray(), and the indices that follow are local to
+        //! that array, which is one placement of one mesh.
+        void accept(osg::PrimitiveIndexFunctor& functor) const;
+
+        //! Bounds of all placements in the owner's local coordinates. It encloses every
+        //! placed mesh's bounding box, so it can be slightly larger than the tightest box
+        //! around the placed vertices.
+        osg::BoundingBox computeBoundingBox() const;
+
+    private:
+        struct Data;
+        std::unique_ptr<Data> _data;
+    };
+} }

@@ -769,6 +769,64 @@ Chonk::getOrCreateCommands(osg::State& state) const
     return gs.commands;
 }
 
+namespace
+{
+    // Copies positions and triangle indices into a plain geometry that OSG can intersect, and
+    // builds its KdTree. `indices` are relative to `vertices`. The mesh is never drawn.
+    osg::ref_ptr<osg::Geometry> makeProxyMesh(const std::string& name,
+        const Chonk::VertexGPU* vertices, std::size_t vertexCount,
+        const Chonk::element_t* indices, std::size_t indexCount)
+    {
+        osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array();
+        positions->reserve(vertexCount);
+        for (std::size_t i = 0; i < vertexCount; ++i)
+            positions->push_back(vertices[i].position);
+
+        osg::ref_ptr<osg::Geometry> mesh = new osg::Geometry();
+        mesh->setName(name);
+        mesh->setUseDisplayList(false);
+        mesh->setUseVertexBufferObjects(false); // never drawn, so it must not claim buffer objects
+        mesh->setVertexArray(positions);
+        if (vertexCount <= 65536u)
+        {
+            // half the index memory for the common small mesh
+            osg::ref_ptr<osg::DrawElementsUShort> elements = new osg::DrawElementsUShort(GL_TRIANGLES);
+            elements->reserve(indexCount);
+            for (std::size_t i = 0; i < indexCount; ++i)
+                elements->push_back(GLushort(indices[i]));
+            mesh->addPrimitiveSet(elements);
+        }
+        else
+        {
+            mesh->addPrimitiveSet(new osg::DrawElementsUInt(GL_TRIANGLES, unsigned(indexCount), indices));
+        }
+
+        // An intersector reads the bounds and the KdTree. Make both here, before any other
+        // thread can see the mesh.
+        mesh->getBoundingBox();
+        Util::InstancedGeometryProxy::buildKdTree(*mesh);
+        return mesh;
+    }
+}
+
+osg::Geometry*
+Chonk::getOrCreateProxyMesh() const
+{
+    // A chonk is shared by many drawables. Whichever places it first makes the mesh.
+    std::call_once(_proxyMeshOnce, [this]()
+    {
+        if (!_vbo_store.empty() && !_ebo_store.empty())
+            _proxyMesh = makeProxyMesh(_name, _vbo_store.data(), _vbo_store.size(), _ebo_store.data(), _ebo_store.size());
+    });
+    return _proxyMesh.get();
+}
+
+osg::Geometry*
+ChonkGeometryPage::getProxyMesh(MeshId id) const
+{
+    return id < _proxyMeshes.size() ? _proxyMeshes[id].get() : nullptr;
+}
+
 const osg::BoundingBoxf&
 Chonk::getBound()
 {
@@ -1370,6 +1428,11 @@ namespace
                 addChild(_source);
                 return;
             }
+            // Both drawables are complete. Index them here so that no intersection has to.
+            drawable->buildIntersectionIndex();
+            if (doubleSided)
+                doubleSided->buildIntersectionIndex();
+
             // Do not change the shared Chonk render-bin StateSet.
             osg::ref_ptr<osg::Group> rendered = new osg::Group();
             rendered->getOrCreateStateSet()->setAttributeAndModes(new osg::CullFace(osg::CullFace::BACK));
@@ -1510,7 +1573,20 @@ ChonkGeometryPage::Ptr
 ChonkGeometryPageBuilder::finish()
 {
     auto page = std::move(_page);
-    return page && !page->_meshes.empty() ? page : ChonkGeometryPage::Ptr();
+    if (!page || page->_meshes.empty())
+        return {};
+
+    // Intersections need each mesh as plain geometry with a KdTree. Make them here, while
+    // loading, so that no query has to. A page stores each mesh's indices relative to that
+    // mesh's first vertex.
+    page->_proxyMeshes.reserve(page->_meshes.size());
+    for (const auto& mesh : page->_meshes)
+    {
+        page->_proxyMeshes.push_back(makeProxyMesh(page->_storage->name(),
+            page->vertices().data() + mesh.firstVertex, mesh.vertexCount,
+            page->indices().data() + mesh.firstIndex, mesh.indexCount));
+    }
+    return page;
 }
 
 Chonk::Ptr
@@ -1649,6 +1725,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
             chonk->_lods.push_back({0u, chonk->_ebo_store.size(), far_pixel_scale, near_pixel_scale});
             chonk->_lods.back().alphaTested = chonk->hasAlphaTest(0, chonk->_vbo_store.size());
             chonk->getBound();
+            chonk->getOrCreateProxyMesh(); // this path does not go through ChonkDrawable::add
         };
         // Reuse the same encoder and material stack for both storage policies.
         ripper.writeMesh = [&](osg::Geometry& geometry, const osg::Matrixd& transform)
@@ -1682,7 +1759,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
         drawable->_batches.reserve(drawable->_batches.size() + staged.size());
         drawable->_batches.merge(staged);
         drawable->_materialArena = textures->getMaterialArena();
-        drawable->_proxy_dirty = true;
+        drawable->_proxyDirty.store(true, std::memory_order_release);
         drawable->dirtyGLObjects();
         drawable->dirtyBound();
         return true;
@@ -1753,7 +1830,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
     drawable->_pageBatches.reserve(drawable->_pageBatches.size() + staged.size());
     drawable->_pageBatches.merge(staged);
     drawable->_materialArena = textures->getMaterialArena();
-    drawable->_proxy_dirty = true;
+    drawable->_proxyDirty.store(true, std::memory_order_release);
     drawable->dirtyGLObjects();
     drawable->dirtyBound();
     return true;
@@ -1801,13 +1878,6 @@ ChonkDrawable::ChonkDrawable(int renderBinNumber) :
     // The ICO only accepts drawables for which VBOs or display lists are enabled:
     setUseVertexBufferObjects(true);
     installRenderBin(this);
-
-    // stores the proxy geometry for intersections, etc.
-    _proxy_verts = new osg::Vec3Array();
-    setVertexArray(_proxy_verts);
-    _proxy_indices = new osg::DrawElementsUInt(GL_TRIANGLES);
-    addPrimitiveSet(_proxy_indices);
-
 }
 
 ChonkDrawable::~ChonkDrawable()
@@ -1962,6 +2032,10 @@ ChonkDrawable::add(Chonk::Ptr chonk, const osg::Matrixf& xform, const osg::Vec2f
 {
     if (chonk)
     {
+        // Make the chonk's intersection mesh and KdTree now, while loading, so that no query
+        // has to. Only the first call for a chonk does any work.
+        chonk->getOrCreateProxyMesh();
+
         std::lock_guard<std::mutex> lock(_m);
         if (!acceptsArena(chonk->_materialArena))
         {
@@ -1970,7 +2044,7 @@ ChonkDrawable::add(Chonk::Ptr chonk, const osg::Matrixf& xform, const osg::Vec2f
         }
         _batches[chonk].push_back(makeInstance(chonk->getBound(), xform, local_uv));
         _materialArena = chonk->_materialArena;
-        _proxy_dirty = true;
+        _proxyDirty.store(true, std::memory_order_release);
 
         // flag all graphics states as requiring an update:
         dirtyGLObjects();
@@ -2039,7 +2113,7 @@ ChonkDrawable::add(ChonkGeometryPage::Ptr page, const std::vector<PagePlacement>
     auto& output = _pageBatches[page];
     output.insert(output.end(), encoded.begin(), encoded.end());
     _materialArena = page->_storage->_materialArena;
-    _proxy_dirty = true;
+    _proxyDirty.store(true, std::memory_order_release);
     dirtyGLObjects();
     dirtyBound();
     return true;
@@ -2221,69 +2295,70 @@ ChonkDrawable::releaseGLObjects(osg::State* state) const
 void
 ChonkDrawable::refreshProxy() const
 {
-    if (_proxy_dirty)
+    if (!_proxyDirty.load(std::memory_order_acquire))
+        return;
+
+    std::lock_guard<std::mutex> lock(_m);
+    if (!_proxyDirty.load(std::memory_order_relaxed))
+        return;
+
+    _proxy.clear();
+
+    // Only the list of batches is rebuilt here. The meshes and their KdTrees were made when
+    // each chonk was first placed and when each page was finished.
+    for (const auto& batch : _batches)
     {
-        std::lock_guard<std::mutex> lock(_m);
-
-        _proxy_verts->clear();
-        _proxy_indices->clear();
-
-        // Include selected page ranges in the CPU intersection proxy.
-        std::size_t num_verts = 0, num_indices = 0;
-        for (auto& batch : _batches)
+        const Instances& instances = batch.second;
+        if (!instances.empty())
         {
-            Chonk::Ptr c = batch.first;
-            for (auto& instance : batch.second)
-            {
-                num_verts += c->_vbo_store.size();
-                num_indices += c->_ebo_store.size();
-            }
+            _proxy.add(batch.first->getOrCreateProxyMesh(),
+                &instances.front().xform, unsigned(instances.size()), sizeof(Instance));
         }
-        for (const auto& batch : _pageBatches)
-            for (const auto& placement : batch.second)
-            {
-                const auto& mesh = batch.first->_meshes[placement.mesh];
-                num_verts += mesh.vertexCount;
-                num_indices += mesh.indexCount;
-            }
-        if (num_verts > std::numeric_limits<unsigned>::max())
-            throw std::length_error("Chonk intersection proxy exceeds index capacity");
-        _proxy_verts->reserve(num_verts);
-        _proxy_indices->reserve(num_indices);
+    }
 
-        // and populate
-        unsigned offset = 0;
-        for (auto& batch : _batches)
+    // A page's placements name their mesh one at a time. Each run of one mesh is a batch.
+    for (const auto& batch : _pageBatches)
+    {
+        const ChonkGeometryPage::Ptr& page = batch.first;
+        const std::vector<PageInstance>& placements = batch.second;
+        for (std::size_t first = 0; first < placements.size(); )
         {
-            Chonk::Ptr c = batch.first;
-            for (auto& instance : batch.second)
-            {
-                for (auto& vert : c->_vbo_store)
-                {
-                    _proxy_verts->push_back(vert.position * instance.xform);
-                }
-                for (auto& index : c->_ebo_store)
-                {
-                    _proxy_indices->push_back(index + offset);
-                }
-                offset += c->_vbo_store.size();
-            }
-        }
-        for (const auto& batch : _pageBatches)
-        {
-            const auto& page = *batch.first;
-            for (const auto& placement : batch.second)
-            {
-                const auto& mesh = page._meshes[placement.mesh];
-                for (unsigned i = 0; i < mesh.vertexCount; ++i)
-                    _proxy_verts->push_back(page.vertices()[mesh.firstVertex+i].position * placement.instance.xform);
-                for (unsigned i = 0; i < mesh.indexCount; ++i)
-                    _proxy_indices->push_back(page.indices()[mesh.firstIndex+i] + offset);
-                offset += mesh.vertexCount;
-            }
-        }
+            const ChonkGeometryPage::MeshId mesh = placements[first].mesh;
+            std::size_t end = first + 1;
+            while (end < placements.size() && placements[end].mesh == mesh)
+                ++end;
 
-        _proxy_dirty = false;
+            _proxy.add(page->getProxyMesh(mesh),
+                &placements[first].instance.xform, unsigned(end - first), sizeof(PageInstance));
+            first = end;
+        }
+    }
+
+    _proxyDirty.store(false, std::memory_order_release);
+}
+
+void
+ChonkDrawable::buildIntersectionIndex()
+{
+    refreshProxy();
+    _proxy.buildPlacementTree();
+}
+
+void
+ChonkDrawable::accept(osg::NodeVisitor& nv)
+{
+    if (Util::InstancedGeometryProxy::handles(nv))
+    {
+        refreshProxy();
+        _proxy.accept(nv, *this);
+        return;
+    }
+
+    if (nv.validNodeMask(*this))
+    {
+        nv.pushOntoNodePath(this);
+        nv.apply(*this);
+        nv.popFromNodePath();
     }
 }
 
@@ -2293,7 +2368,7 @@ ChonkDrawable::accept(osg::PrimitiveFunctor& f) const
     if (!empty())
     {
         refreshProxy();
-        osg::Geometry::accept(f);
+        _proxy.accept(f);
     }
 }
 
@@ -2303,8 +2378,19 @@ ChonkDrawable::accept(osg::PrimitiveIndexFunctor& f) const
     if (!empty())
     {
         refreshProxy();
-        osg::Geometry::accept(f);
+        _proxy.accept(f);
     }
+}
+
+bool
+ChonkDrawable::traversePlacements(osg::NodeVisitor& nv)
+{
+    if (empty())
+        return false;
+
+    refreshProxy();
+    _proxy.traverse(nv);
+    return true;
 }
 
 void

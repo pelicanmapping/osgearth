@@ -8,6 +8,7 @@
 
 #include <osgEarth/Common>
 #include <osgEarth/Containers>
+#include <osgEarth/InstancedGeometryProxy>
 #include <osgEarth/VirtualProgram>
 #include <osg/NodeVisitor>
 #include <osg/Drawable>
@@ -23,42 +24,71 @@ namespace osgEarth { namespace Util
 
     namespace DrawInstanced
     {
-        class OSGEARTH_EXPORT InstanceGeometry : public osg::Geometry
+        /**
+         * A geometry drawn once per instance matrix.
+         *
+         * The vertex and primitive data describe one instance. Intersections, primitive
+         * functors and bounds nevertheless cover every instance; an InstancedGeometryProxy
+         * answers them from the one mesh and the matrices, so no expanded copy is stored.
+         */
+        class OSGEARTH_EXPORT InstanceGeometry : public osg::Geometry, public Util::InstancedGeometryProxy::Owner
         {
         public:
             InstanceGeometry();
             InstanceGeometry(const osg::Geometry& geometry);
             InstanceGeometry(const InstanceGeometry&, const osg::CopyOp& copyop = osg::CopyOp::SHALLOW_COPY);
-            META_Node(osgEarth::Util::DrawInstanced, InstanceGeometry);
+
+            // META_Node without its accept(NodeVisitor&), which is declared below.
+            META_Object(osgEarth::Util::DrawInstanced, InstanceGeometry);
 
             //! Positioning matrices for each instance. 
             //! NOTE that each matrix includes an embedded object ID - do not use it directly;
             //! call decodeMatrix() to extract it.
             const std::vector< osg::Matrixf >& getMatrices() const;
+
+            //! Sets the instance matrices. The vertex array and primitive sets present at
+            //! this call are the ones intersections and functors will use, so set those first.
+            //! Do not call this while another thread is intersecting or visiting this geometry.
             void setMatrices(const std::vector< osg::Matrixf >& matrices);
 
             //! Decodes an encoded matrix into one you can use for math.
             static osg::Matrixf decodeMatrix(const osg::Matrixf& matrix);
 
-            //! A mesh comprising all geometry instances; you can use this for intersection
-            //! or bounds testing
-            osg::Geometry* getProxyGeometry() const {
-                return _mesh;
-            }
-
         public: // osg::Geometry
 
+            //! An intersection visitor is sent through every instance; see
+            //! InstancedGeometryProxy for what its hit records contain, and for why a
+            //! direct osg::Geode parent makes intersections slow. Any other visitor is
+            //! dispatched as for an ordinary Geometry.
+            void accept(osg::NodeVisitor& nv) override;
+
             bool supports(const osg::PrimitiveFunctor& f) const override { return true; }
+
+            //! Sends the triangles of every instance, in this geometry's local coordinates.
             void accept(osg::PrimitiveFunctor& f) const override;
 
             bool supports(const osg::PrimitiveIndexFunctor& f) const override { return true; }
+
+            //! Sends the triangles of every instance. The functor is told each instance's
+            //! vertex array through setVertexArray(), and the indices that follow are local
+            //! to it; they are not indices into getVertexArray() offset per instance.
             void accept(osg::PrimitiveIndexFunctor& f) const override;
 
+            //! Bounds of every instance.
             osg::BoundingBox computeBoundingBox() const override;
+
+        public: // InstancedGeometryProxy::Owner
+
+            //! Shows `nv` each instance as a transform over the one mesh. Returns false when
+            //! there are no instance matrices, or the vertices are not an osg::Vec3Array.
+            bool traversePlacements(osg::NodeVisitor& nv) override;
 
         private:
             std::vector<osg::Matrixf> _matrices;
-            osg::ref_ptr<osg::Geometry> _mesh;
+            Util::InstancedGeometryProxy _proxy;
+
+            //! Points _proxy at the current mesh data and matrices.
+            void updateProxy();
         };
 
         /**
@@ -111,6 +141,9 @@ namespace osgEarth { namespace Util
          * nodes into shader uniforms that can be used with the VirtualProgram
          * created by createDrawInstacedShaders.
          * NOTE: You must also call install(StateSet) to activate instancing.
+         * NOTE: Each osg::Geode that directly parents a converted geometry is replaced
+         * by an osg::Group with the same children, state and callbacks. Under a Geode,
+         * OSG would intersect every triangle of every instance; see InstancedGeometryProxy.
          * @return false If instancing is not available
          */
         extern OSGEARTH_EXPORT bool convertGraphToUseDrawInstanced(

@@ -1969,6 +1969,10 @@ VegetationLayer::createDrawable(
         }
     }
 
+    // The drawable is complete. Index it here, on the loading thread, so that no
+    // intersection has to.
+    result->buildIntersectionIndex();
+
     return result;
 }
 

@@ -12,6 +12,9 @@
 #include <vector>
 #include <istream>
 #include <functional>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 
 namespace osgDB
 {
@@ -91,7 +94,7 @@ namespace osgEarth
         explicit Config(const std::string& key, Config&& value) noexcept :
             _key(key)
         {
-            add(value);
+            add(std::move(value));
         }
         
         Config& operator=(Config&& rhs) noexcept {
@@ -274,20 +277,18 @@ namespace osgEarth
 #ifdef OE_CONFIG_MOVE_SEMATICS
         //! Move a config as a child
         Config& add(Config&& conf) noexcept {
-            _children.emplace_back(conf);
+            _children.emplace_back(std::move(conf));
             _children.back().setReferrer(_referrer);
-            conf.clear();
             return _children.back();
         }
         Config& add(const std::string& key, Config&& conf) noexcept {
-            Config& result = add(conf);
+            Config& result = add(std::move(conf));
             result.key() = key;
-            conf.clear();
             return result;
         }
         Config& set(Config&& conf) noexcept {
             remove(conf.key());
-            return add(conf);
+            return add(std::move(conf));
         }
 #endif
 
@@ -601,6 +602,32 @@ namespace osgEarth
         _isNumber = true;
     }
 
+    namespace detail
+    {
+        //! Parses up to N comma-separated floating-point components without tokenizing or allocating.
+        template<typename Scalar, int N>
+        inline void parseCommaVector(const std::string& s, Scalar* out)
+        {
+            const char* p = s.c_str();
+            for (int i = 0; i < N; ++i)
+            {
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+                char* end = nullptr;
+                errno = 0;
+                const double v = std::strtod(p, &end);
+                out[i] = (end != p && errno != ERANGE) ? static_cast<Scalar>(v) : Scalar(0);
+                const char* comma = std::strchr(p, ',');
+                if (!comma)
+                {
+                    for (int j = i + 1; j < N; ++j)
+                        out[j] = Scalar(0);
+                    return;
+                }
+                p = comma + 1;
+            }
+        }
+    }
+
     // Specializations (OSG types)
 
     template<> inline Config& Config::set<osg::Vec2f>(const std::string& key, const optional<osg::Vec2f>& opt) {
@@ -611,9 +638,8 @@ namespace osgEarth
         return *this;
     }
     template<> inline bool Config::get<osg::Vec2f>(const std::string& key, optional<osg::Vec2f>& output) const {
-        if (hasChild(key)) {
-            output.mutable_value().x() = as<float>(getToken(value(key), 0, ','), 0.0f);
-            output.mutable_value().y() = as<float>(getToken(value(key), 1, ','), 0.0f);
+        if (const Config* c = child_ptr(key)) {
+            detail::parseCommaVector<float, 2>(c->value(), output.mutable_value().ptr());
             return true;
         }
         else
@@ -628,9 +654,8 @@ namespace osgEarth
         return *this;
     }
     template<> inline bool Config::get<osg::Vec2d>(const std::string& key, optional<osg::Vec2d>& output) const {
-        if (hasChild(key)) {
-            output.mutable_value().x() = as<double>(getToken(value(key), 0, ','), 0.0);
-            output.mutable_value().y() = as<double>(getToken(value(key), 1, ','), 0.0);
+        if (const Config* c = child_ptr(key)) {
+            detail::parseCommaVector<double, 2>(c->value(), output.mutable_value().ptr());
             return true;
         }
         else
@@ -645,10 +670,8 @@ namespace osgEarth
         return *this;
     }
     template<> inline bool Config::get<osg::Vec3f>(const std::string& key, optional<osg::Vec3f>& output) const {
-        if (hasChild(key)) {
-            output.mutable_value().x() = as<float>(getToken(value(key), 0, ','), 0.0f);
-            output.mutable_value().y() = as<float>(getToken(value(key), 1, ','), 0.0f);
-            output.mutable_value().z() = as<float>(getToken(value(key), 2, ','), 0.0f);
+        if (const Config* c = child_ptr(key)) {
+            detail::parseCommaVector<float, 3>(c->value(), output.mutable_value().ptr());
             return true;
         }
         else
@@ -663,10 +686,8 @@ namespace osgEarth
         return *this;
     }
     template<> inline bool Config::get<osg::Vec3d>(const std::string& key, optional<osg::Vec3d>& output) const {
-        if (hasChild(key)) {
-            output.mutable_value().x() = as<double>(getToken(value(key), 0, ','), 0.0);
-            output.mutable_value().y() = as<double>(getToken(value(key), 1, ','), 0.0);
-            output.mutable_value().z() = as<double>(getToken(value(key), 2, ','), 0.0);
+        if (const Config* c = child_ptr(key)) {
+            detail::parseCommaVector<double, 3>(c->value(), output.mutable_value().ptr());
             return true;
         }
         else

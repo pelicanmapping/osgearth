@@ -6,6 +6,7 @@
 
 #include <osgEarth/Common>
 #include <osgEarth/GLUtils>
+#include <osgEarth/InstancedGeometryProxy>
 #include <osgEarth/TextureArena>
 #include <osgEarth/MaterialArena>
 #include <osgEarth/Utils>
@@ -17,6 +18,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <atomic>
+#include <mutex>
 
 // Usage hint to signal which textures are external materials. Currently only two slots are supported [0, 1]
 #define CHONK_HINT_EXTENDED_MATERIAL_SLOT "osgEarth.Chonk.ExtendedMaterial.Slot"
@@ -146,8 +148,19 @@ namespace osgEarth
         //! resolving texture handles and uploading buffers.
         const DrawCommands& getOrCreateCommands(osg::State&) const;
 
+        //! This chonk's triangles as a plain mesh with a KdTree, for CPU queries such as
+        //! intersections. The first call makes both, by copying the positions and indices,
+        //! and every drawable that places this chonk then shares them. ChonkDrawable::add()
+        //! calls it, so the cost is paid while loading and not by a query. The mesh holds
+        //! every LOD's triangles. Returns null for a chonk with no triangles. Thread-safe,
+        //! but call it only once the chonk has all its LODs: one added later is not in the
+        //! mesh.
+        osg::Geometry* getOrCreateProxyMesh() const;
+
     private:
         Chonk();
+        mutable std::once_flag _proxyMeshOnce;          // makes _proxyMesh
+        mutable osg::ref_ptr<osg::Geometry> _proxyMesh;
 
         friend class ChonkFactory;
         friend class ChonkDrawable;
@@ -181,11 +194,17 @@ namespace osgEarth
         //! in the current context. Commands correspond one-to-one with meshes.
         const Chonk::DrawCommands& getOrCreateCommands(osg::State& state) const;
 
+        //! Mesh `id` as a plain mesh with a KdTree, for CPU queries such as intersections.
+        //! The builder's finish() makes one for every mesh in the page, and every drawable
+        //! that places the mesh shares it. Returns null for an invalid id.
+        osg::Geometry* getProxyMesh(MeshId id) const;
+
     private:
         //! Only builders create mutable pages; finish publishes const ownership.
         ChonkGeometryPage();
         Chonk::Ptr _storage;
         std::vector<Mesh> _meshes;
+        std::vector<osg::ref_ptr<osg::Geometry>> _proxyMeshes; // by MeshId; filled by the builder's finish()
         friend class ChonkGeometryPageBuilder;
         friend class ChonkDrawable;
         friend class ChonkFactory;
@@ -345,11 +364,17 @@ namespace osgEarth
 
     /**
      * Renders batches of chonks with gpu culling.
+     *
+     * To the rest of OSG it still reads as geometry. Intersections, primitive functors and
+     * osgEarth's TriangleVisitor cover every placement, answered by an InstancedGeometryProxy
+     * from each chonk's own mesh and the placement matrices, so no expanded copy is stored.
+     * See that class for what a hit record contains. The drawable itself has no vertex array.
      */
-    class OSGEARTH_EXPORT ChonkDrawable : public osg::Geometry
+    class OSGEARTH_EXPORT ChonkDrawable : public osg::Geometry, public Util::InstancedGeometryProxy::Owner
     {
     public:
-        META_Node(osgEarth, ChonkDrawable);
+        // META_Node without its accept(NodeVisitor&), which is declared below.
+        META_Object(osgEarth, ChonkDrawable);
 
         using Vector = std::vector<osg::ref_ptr<ChonkDrawable>>;
 
@@ -401,6 +426,14 @@ namespace osgEarth
         //! Validate and append a page's placements together, retaining the page
         //! once and dirtying GPU tables/bounds once. Validation failure is atomic.
         bool add(ChonkGeometryPage::Ptr page, const std::vector<PagePlacement>& placements);
+
+        //! Builds the index an intersection uses to find the placements a ray can reach.
+        //! Call it once the drawable has all its placements, from the thread that filled it,
+        //! so that the first intersection does not build it on its own thread. Optional, and
+        //! no effect on rendering. A placement added afterwards makes the next intersection
+        //! rebuild it. A KdTreeBuilder visit does the same, so a tile loaded by SimplePager
+        //! needs no call.
+        void buildIntersectionIndex();
 
         //! The timestamp at which this drawable was first created.
         //! Used for new data fade-in.
@@ -666,16 +699,35 @@ namespace osgEarth
 
     public:
         // support intersectors and stats visitors
+
+        //! An intersection visitor is sent through every placement it can reach; see
+        //! InstancedGeometryProxy for what its hit records contain, and for why a direct
+        //! osg::Geode parent makes intersections slow. Any other visitor is dispatched as
+        //! for an ordinary Geometry.
+        void accept(osg::NodeVisitor& nv) override;
+
         bool supports(const osg::PrimitiveFunctor& f) const override { return true; }
+
+        //! Sends the triangles of every placement, in this drawable's local coordinates.
         void accept(osg::PrimitiveFunctor&) const override;
 
         bool supports(const osg::PrimitiveIndexFunctor& f) const override { return true; }
+
+        //! Sends the triangles of every placement. The functor is told each placement's
+        //! vertex array through setVertexArray(), and the indices that follow are local to it.
         void accept(osg::PrimitiveIndexFunctor&) const override;
 
+        //! Shows `nv` each placement as a transform over its chonk's mesh. Returns false
+        //! for an empty drawable.
+        bool traversePlacements(osg::NodeVisitor& nv) override;
+
     private:
-        mutable bool _proxy_dirty = true;
-        mutable osg::Vec3Array* _proxy_verts = nullptr;
-        mutable osg::DrawElementsUInt* _proxy_indices = nullptr;
+        mutable std::atomic<bool> _proxyDirty{true}; // the placements changed since _proxy was filled
+        mutable Util::InstancedGeometryProxy _proxy;
+
+        //! Points _proxy at the current chonks, pages and placements, if they changed since
+        //! the last call. Queries on several threads may race to be first. A change to the
+        //! placements must not overlap a query, as for any edit to a scene graph.
         void refreshProxy() const;
         void update_gl_objects(GLObjects&, osg::State&) const;
         ChonkDrawable(const ChonkDrawable& rhs, const osg::CopyOp&) { }

@@ -1648,6 +1648,10 @@ FeatureModelGraph::createOrUpdateNode(FeatureCursor*           cursor,
                 output = drawable;
             }
         }
+
+        // The drawable is complete. Index it here, on the loading thread, so that no
+        // intersection has to.
+        drawable->buildIntersectionIndex();
     }
 
     return ok;

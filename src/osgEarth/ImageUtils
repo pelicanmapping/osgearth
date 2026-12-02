@@ -396,14 +396,16 @@ namespace osgEarth { namespace Util
             inline void forEachPixel(CALLABLE&& func)
             {
                 _break = false;
-                int tt = _image->t(), ss = _image->s(), rr = _image->r();
+                const int tt = _image->t(), ss = _image->s(), rr = _image->r();
+                const double invT = tt > 1 ? 1.0 / static_cast<double>(tt - 1) : 0.0;
+                const double invS = ss > 1 ? 1.0 / static_cast<double>(ss - 1) : 0.0;
                 for (_t = 0; _t < tt && !_break; ++_t)
                 {
-                    _v = (double)_t / (double)(_image->t() - 1);
+                    _v = static_cast<double>(_t) * invT;
 
                     for (_s = 0; _s < ss && !_break; ++_s)
                     {
-                        _u = (double)_s / (double)(_image->s() - 1);
+                        _u = static_cast<double>(_s) * invS;
 
                         for (_r = 0; _r < rr && !_break; ++_r)
                         {

@@ -31,6 +31,8 @@ namespace
 void
 OgrUtils::populate( OGRGeometryH geomHandle, Geometry* target, int numPoints )
 {
+    if (numPoints > 0)
+        target->reserve(target->size() + static_cast<std::size_t>(numPoints));
     for (int v = 0; v < numPoints; ++v)
     {
         double x=0, y=0, z=0;
@@ -49,6 +51,7 @@ OgrUtils::createTIN(OGRGeometryH geomHandle)
     int numParts = OGR_G_GetGeometryCount(geomHandle);
     if (numParts > 0)
     {
+        multi->getComponents().reserve(static_cast<std::size_t>(numParts));
         for (int p = 0; p < numParts; p++)
         {
             OGRGeometryH partRef = OGR_G_GetGeometryRef(geomHandle, p);
@@ -100,6 +103,8 @@ OgrUtils::createPolygon( OGRGeometryH geomHandle, bool rewindPolygons)
             if ( p == 0 )
             {
                 output = new osgEarth::Polygon( numPoints );
+                if (numParts > 1)
+                    output->getHoles().reserve(static_cast<std::size_t>(numParts - 1));
                 populate( partRef, output, numPoints );
                 if (rewindPolygons)
                 {
@@ -203,6 +208,8 @@ OgrUtils::createGeometry( OGRGeometryH geomHandle, bool rewindPolygons)
     case wkbMultiPolygonZM:
         MultiGeometry* multi = new MultiGeometry();
         numGeoms = OGR_G_GetGeometryCount( geomHandle );
+        if (numGeoms > 0)
+            multi->getComponents().reserve(static_cast<std::size_t>(numGeoms));
         for( int n=0; n<numGeoms; n++ )
         {
             OGRGeometryH subGeomRef = OGR_G_GetGeometryRef( geomHandle, n );
@@ -443,20 +450,23 @@ OGRFeatureFactory::createFeature(OGRFeatureH handle) const
         feature->geoInterp() = interp.value();
 
     int numAttrs = OGR_F_GetFieldCount(handle);
+    std::string fallbackName;
     for (int i = 0; i < numAttrs; ++i)
     {
         OGRFieldDefnH field_handle_ref = OGR_F_GetFieldDefnRef( handle, i );
 
-        // get the field name and convert to lower case:
-        std::string name;
-        if (i < fieldNames.size())
+        // Reuse cached lowercase field names without copying on every attribute of every feature.
+        const std::string* namePtr = nullptr;
+        if (static_cast<std::size_t>(i) < fieldNames.size())
         {
-            name = fieldNames[i];
+            namePtr = &fieldNames[i];
         }
         else
         {
-            name = osgEarth::toLower(std::string(OGR_Fld_GetNameRef(field_handle_ref)));
+            fallbackName = osgEarth::toLower(std::string(OGR_Fld_GetNameRef(field_handle_ref)));
+            namePtr = &fallbackName;
         }
+        const std::string& name = *namePtr;
 
         // get the field type and set the value appropriately
         OGRFieldType field_type = OGR_Fld_GetType( field_handle_ref );
@@ -508,7 +518,7 @@ OGRFeatureFactory::createFeature(OGRFeatureH handle) const
                 if (IsFieldSet( handle, i ))
                 {
                     const char* value = OGR_F_GetFieldAsString(handle, i);
-                    feature->set( name, std::string(value) );
+                    feature->set( name, value );
                 }
                 else if (keepNullValues)
                 {

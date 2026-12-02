@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <stack>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -193,22 +194,25 @@ osgEarth::Util::getAbsolutePath(const std::string& path)
 bool
 osgEarth::Util::isRelativePath(const std::string& fileName)
 {
-    //If it is a URL, it is not relative
+    // If it is a URL, it is not relative
     if (osgDB::containsServerAddress( fileName ) ) return false;
 
-    std::string native = osgDB::convertFileNameToNativeStyle(fileName);
 #if defined(_WIN32)  && !defined(__CYGWIN__)
-    //Check to see if the path begins with a drive letter like "C:\data"
-    if (native.size() >= 3 && native[1] == ':' && native[2] == '\\') return false;
+    // Check directly for drive-letter paths ("C:\data" / "C:/data") or UNC paths ("\\server\data")
+    // without allocating a normalized copy of fileName.
+    if (fileName.size() >= 3 && fileName[1] == ':' && (fileName[2] == '\\' || fileName[2] == '/'))
+        return false;
 
-    //Check to see if the path is network path like "\\server1\data"
-    if (native.size() >= 2 && native[0] == '\\' && native[1] == '\\') return false;
+    if (fileName.size() >= 2 &&
+        (fileName[0] == '\\' || fileName[0] == '/') &&
+        (fileName[1] == '\\' || fileName[1] == '/'))
+        return false;
 
-    //The path must be relative
+    // The path must be relative
     return true;
 #else
-    //Absolute paths in Unix will start with a '/'
-    return !(native.size() >= 1 && native[0] == '/');
+    // Absolute paths in Unix start with a '/' (or '\\' normalized to '/').
+    return !(fileName.size() >= 1 && (fileName[0] == '/' || fileName[0] == '\\'));
 #endif
 }
 
@@ -362,15 +366,22 @@ osgEarth::Util::stripRelativePaths(const std::string& filename)
         return filename;
     }
 
-    std::list<std::string> directories;
-    int start = 0;
-    for (unsigned int i = 0; i < filename.size(); ++i)
+    // Fast path: absolute path with only forward slashes and no "/." segments needs no normalization.
+    if (filename.find('\\') == std::string::npos && filename.find("/.") == std::string::npos)
     {
-        if (filename[i] == '\\' || filename[i] == '/')
-        {
-            //Get the current directory
-            std::string dir = filename.substr(start, i - start);
+        return filename;
+    }
 
+    std::vector<std::string_view> directories;
+    directories.reserve(16u);
+    std::size_t start = 0;
+    const char* data = filename.data();
+    const std::size_t len = filename.size();
+    for (std::size_t i = 0; i < len; ++i)
+    {
+        if (data[i] == '\\' || data[i] == '/')
+        {
+            std::string_view dir(data + start, i - start);
             if (dir != "..")
             {
                 if (dir != ".")
@@ -387,15 +398,15 @@ osgEarth::Util::stripRelativePaths(const std::string& filename)
     }
 
     std::string path;
-    for (std::list<std::string>::iterator itr = directories.begin();
-        itr != directories.end();
-        ++itr)
+    path.reserve(len);
+    for (const auto& dir : directories)
     {
-        path += *itr;
-        path += "/";
+        path.append(dir.data(), dir.size());
+        path.push_back('/');
     }
 
-    path += filename.substr(start, std::string::npos);
+    if (start < len)
+        path.append(data + start, len - start);
     return path;
 }
 
@@ -413,7 +424,7 @@ std::string osgEarth::Util::removeQueryParams(const std::string& uri) {
 bool
 osgEarth::Util::isArchive(const std::string& path)
 {
-    osgDB::Registry::ArchiveExtensionList list = osgDB::Registry::instance()->getArchiveExtensions();
+    const osgDB::Registry::ArchiveExtensionList& list = osgDB::Registry::instance()->getArchiveExtensions();
     for( osgDB::Registry::ArchiveExtensionList::const_iterator i = list.begin(); i != list.end(); ++i )
     {
         if ( osgEarth::Util::ciEndsWith(path, ("."+*i)) )
@@ -425,7 +436,7 @@ osgEarth::Util::isArchive(const std::string& path)
 bool
 osgEarth::Util::isPathToArchivedFile(const std::string& path)
 {
-    osgDB::Registry::ArchiveExtensionList list = osgDB::Registry::instance()->getArchiveExtensions();
+    const osgDB::Registry::ArchiveExtensionList& list = osgDB::Registry::instance()->getArchiveExtensions();
     for( osgDB::Registry::ArchiveExtensionList::const_iterator i = list.begin(); i != list.end(); ++i )
     {
         if (path.find("."+*i+"/")  != std::string::npos ||

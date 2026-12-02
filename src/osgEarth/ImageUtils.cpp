@@ -16,6 +16,14 @@
 #include <osg/ValueObject>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#    include <emmintrin.h>
+#    define OSGEARTH_HAVE_SSE2 1
+#endif
 
 // Flip to 0 to compare against the old OSG GLU scaler path.
 #ifndef OSGEARTH_USE_STB_IMAGE_RESIZE
@@ -167,6 +175,92 @@ namespace
         }
     }
 
+    //! Fast 2x2 integer box downsample for even-dimension unsigned-byte images (1, 2, or 4 channels).
+    //! Preserves arbitrary row strides and rounds with (a + b + c + d + 2) >> 2.
+    bool
+    downsample2x2UByte(
+        GLenum pixelFormat,
+        int out_s, int out_t,
+        const unsigned char* srcData, int srcStride,
+        unsigned char* dstData, int dstStride)
+    {
+        int channels = 0;
+        switch (pixelFormat)
+        {
+        case GL_RGBA:
+        case GL_BGRA:
+            channels = 4;
+            break;
+        case GL_RG:
+        case GL_LUMINANCE_ALPHA:
+            channels = 2;
+            break;
+        case GL_RED:
+        case GL_LUMINANCE:
+        case GL_ALPHA:
+            channels = 1;
+            break;
+        default:
+            return false;
+        }
+
+        if (channels == 4)
+        {
+            for (int y = 0; y < out_t; ++y)
+            {
+                const unsigned char* r0 = srcData + (2 * y) * srcStride;
+                const unsigned char* r1 = r0 + srcStride;
+                unsigned char* dst = dstData + y * dstStride;
+                for (int x = 0; x < out_s; ++x)
+                {
+                    dst[0] = static_cast<unsigned char>((r0[0] + r0[4] + r1[0] + r1[4] + 2) >> 2);
+                    dst[1] = static_cast<unsigned char>((r0[1] + r0[5] + r1[1] + r1[5] + 2) >> 2);
+                    dst[2] = static_cast<unsigned char>((r0[2] + r0[6] + r1[2] + r1[6] + 2) >> 2);
+                    dst[3] = static_cast<unsigned char>((r0[3] + r0[7] + r1[3] + r1[7] + 2) >> 2);
+                    r0 += 8;
+                    r1 += 8;
+                    dst += 4;
+                }
+            }
+            return true;
+        }
+        else if (channels == 2)
+        {
+            for (int y = 0; y < out_t; ++y)
+            {
+                const unsigned char* r0 = srcData + (2 * y) * srcStride;
+                const unsigned char* r1 = r0 + srcStride;
+                unsigned char* dst = dstData + y * dstStride;
+                for (int x = 0; x < out_s; ++x)
+                {
+                    dst[0] = static_cast<unsigned char>((r0[0] + r0[2] + r1[0] + r1[2] + 2) >> 2);
+                    dst[1] = static_cast<unsigned char>((r0[1] + r0[3] + r1[1] + r1[3] + 2) >> 2);
+                    r0 += 4;
+                    r1 += 4;
+                    dst += 2;
+                }
+            }
+            return true;
+        }
+        else // channels == 1
+        {
+            for (int y = 0; y < out_t; ++y)
+            {
+                const unsigned char* r0 = srcData + (2 * y) * srcStride;
+                const unsigned char* r1 = r0 + srcStride;
+                unsigned char* dst = dstData + y * dstStride;
+                for (int x = 0; x < out_s; ++x)
+                {
+                    dst[0] = static_cast<unsigned char>((r0[0] + r0[1] + r1[0] + r1[1] + 2) >> 2);
+                    r0 += 2;
+                    r1 += 2;
+                    dst += 1;
+                }
+            }
+            return true;
+        }
+    }
+
     bool
     scaleImageForMipmap(
         const osg::Image* image,
@@ -175,6 +269,31 @@ namespace
         int inputRowLength = 0,
         int outputRowLength = 0)
     {
+        if (in_s == out_s * 2 && in_t == out_t * 2 &&
+            image->getDataType() == GL_UNSIGNED_BYTE)
+        {
+            const int inputStride = osg::Image::computeRowWidthInBytes(
+                inputRowLength > 0 ? inputRowLength : in_s,
+                image->getPixelFormat(),
+                image->getDataType(),
+                image->getPacking());
+
+            const int outputStride = osg::Image::computeRowWidthInBytes(
+                outputRowLength > 0 ? outputRowLength : out_s,
+                image->getPixelFormat(),
+                image->getDataType(),
+                image->getPacking());
+
+            if (downsample2x2UByte(
+                image->getPixelFormat(),
+                out_s, out_t,
+                static_cast<const unsigned char*>(inputData), inputStride,
+                static_cast<unsigned char*>(outputData), outputStride))
+            {
+                return true;
+            }
+        }
+
         stbir_pixel_layout pixelLayout = STBIR_1CHANNEL;
         stbir_datatype dataType = STBIR_TYPE_UINT8;
 
@@ -461,56 +580,298 @@ ImageUtils::resizeImage(const osg::Image* input,
             colSamples[output_col] = makeSample(input_col, static_cast<int>(in_s));
         }
 
-        for( unsigned int output_row=0; output_row < out_t; output_row++ )
+        const GLenum srcFmt = input->getPixelFormat();
+        const GLenum dstFmt = output->getPixelFormat();
+        const GLenum srcType = input->getDataType();
+        const GLenum dstType = output->getDataType();
+        const bool sameRGBA8 = (srcFmt == dstFmt) && (srcType == GL_UNSIGNED_BYTE) && (dstType == GL_UNSIGNED_BYTE) &&
+            (srcFmt == GL_RGBA || srcFmt == GL_BGRA);
+        const bool sameRGB8 = (srcFmt == dstFmt) && (srcType == GL_UNSIGNED_BYTE) && (dstType == GL_UNSIGNED_BYTE) &&
+            (srcFmt == GL_RGB || srcFmt == GL_BGR);
+        const bool sameR32F = (srcFmt == dstFmt) && (srcType == GL_FLOAT) && (dstType == GL_FLOAT) &&
+            (srcFmt == GL_RED || srcFmt == GL_LUMINANCE);
+
+        if (sameRGBA8)
         {
-            const ResizeSample& row = rowSamples[output_row];
+            const unsigned srcRowBytes = input->getRowStepInBytes();
+            const unsigned srcImgBytes = input->getImageSizeInBytes();
+            const unsigned dstRowBytes = mipmapLevel == 0 ?
+                output->getRowStepInBytes() : (output->getRowStepInBytes() >> mipmapLevel);
+            const unsigned dstImgBytes = mipmapLevel == 0 ?
+                output->getImageSizeInBytes() : (output->getImageSizeInBytes() >> mipmapLevel);
+            unsigned char* dstBase = mipmapLevel == 0 ? output->data() : output->getMipmapData(mipmapLevel);
+            const unsigned char* srcBase = input->data();
 
-            for( unsigned int output_col = 0; output_col < out_s; output_col++ )
+            // Precompute float column weights once for fast SSE2/scalar inner loop.
+            std::vector<float> colW0(out_s), colW1(out_s);
+            for (unsigned int c = 0; c < out_s; ++c)
             {
-                const ResizeSample& col = colSamples[output_col];
+                const bool exact = (colSamples[c].max == colSamples[c].min);
+                colW0[c] = exact ? 1.0f : static_cast<float>(colSamples[c].weight0);
+                colW1[c] = exact ? 0.0f : static_cast<float>(colSamples[c].weight1);
+            }
 
-                for(int layer=0; layer<input->r(); ++layer)
+            for (int layer = 0; layer < input->r(); ++layer)
+            {
+                const unsigned char* srcLayer = srcBase + layer * srcImgBytes;
+                unsigned char* dstLayer = dstBase + layer * dstImgBytes;
+
+                for (unsigned int output_row = 0; output_row < out_t; ++output_row)
                 {
-                    if (bilinear)
-                    {
-                        osg::Vec4 urColor = read(col.max, row.max, layer);
-                        osg::Vec4 llColor = read(col.min, row.min, layer);
-                        osg::Vec4 ulColor = read(col.min, row.max, layer);
-                        osg::Vec4 lrColor = read(col.max, row.min, layer);
+                    const ResizeSample& row = rowSamples[output_row];
+                    unsigned char* dstRow = dstLayer + output_row * dstRowBytes;
 
-                        if ((col.max == col.min) && (row.max == row.min))
+                    if (!bilinear)
+                    {
+                        const unsigned char* srcRow = srcLayer + row.nearest * srcRowBytes;
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
                         {
-                            // Exact value
-                            color = urColor;
-                        }
-                        else if (col.max == col.min)
-                        {
-                            // Linear interpolate vertically
-                            color = llColor * row.weight0 + ulColor * row.weight1;
-                        }
-                        else if (row.max == row.min)
-                        {
-                            // Linear interpolate horizontally
-                            color = llColor * col.weight0 + lrColor * col.weight1;
-                        }
-                        else
-                        {
-                            // Bilinear interpolate
-                            osg::Vec4 r1 = llColor * col.weight0 + lrColor * col.weight1;
-                            osg::Vec4 r2 = ulColor * col.weight0 + urColor * col.weight1;
-                            color = r1 * row.weight0 + r2 * row.weight1;
+                            const unsigned char* sp = srcRow + colSamples[output_col].nearest * 4;
+                            unsigned char* dp = dstRow + output_col * 4;
+                            std::memcpy(dp, sp, 4);
                         }
                     }
                     else
                     {
-                        // nearest neighbor:
-                        read(color, col.nearest, row.nearest, layer); // read pixel from mip level 0.
-
-                        // old code
-                        //color = read( (int)input_col, (int)input_row, layer ); // read pixel from mip level 0
+                        const unsigned char* rowMin = srcLayer + row.min * srcRowBytes;
+                        const unsigned char* rowMax = srcLayer + row.max * srcRowBytes;
+                        const bool exactRow = (row.max == row.min);
+                        const float rw0 = exactRow ? 1.0f : static_cast<float>(row.weight0);
+                        const float rw1 = exactRow ? 0.0f : static_cast<float>(row.weight1);
+#ifdef OSGEARTH_HAVE_SSE2
+                        const __m128 zero = _mm_setzero_ps();
+                        const __m128i izero = _mm_setzero_si128();
+                        const __m128 vScale = _mm_set1_ps(static_cast<float>(1.0 / 255.0));
+                        const __m128 v255 = _mm_set1_ps(255.0f);
+                        const __m128 vRw0 = _mm_set1_ps(rw0);
+                        const __m128 vRw1 = _mm_set1_ps(rw1);
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                        {
+                            const int cMin = colSamples[output_col].min * 4;
+                            const int cMax = colSamples[output_col].max * 4;
+                            unsigned char* dp = dstRow + output_col * 4;
+                            if (exactRow && cMin == cMax)
+                            {
+                                std::memcpy(dp, rowMin + cMin, 4);
+                                continue;
+                            }
+                            const __m128 vCw0 = _mm_set1_ps(colW0[output_col]);
+                            const __m128 vCw1 = _mm_set1_ps(colW1[output_col]);
+                            int p00, p10, p01, p11;
+                            std::memcpy(&p00, rowMin + cMin, 4);
+                            std::memcpy(&p10, rowMin + cMax, 4);
+                            __m128i u00 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(p00), izero);
+                            __m128i u10 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(p10), izero);
+                            __m128 f00 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(u00, izero)), vScale);
+                            __m128 f10 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(u10, izero)), vScale);
+                            __m128 r1 = _mm_add_ps(_mm_mul_ps(f00, vCw0), _mm_mul_ps(f10, vCw1));
+                            __m128 res;
+                            if (exactRow)
+                            {
+                                res = r1;
+                            }
+                            else
+                            {
+                                std::memcpy(&p01, rowMax + cMin, 4);
+                                std::memcpy(&p11, rowMax + cMax, 4);
+                                __m128i u01 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(p01), izero);
+                                __m128i u11 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(p11), izero);
+                                __m128 f01 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(u01, izero)), vScale);
+                                __m128 f11 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(u11, izero)), vScale);
+                                __m128 r2 = _mm_add_ps(_mm_mul_ps(f01, vCw0), _mm_mul_ps(f11, vCw1));
+                                res = _mm_add_ps(_mm_mul_ps(r1, vRw0), _mm_mul_ps(r2, vRw1));
+                            }
+                            __m128i i32 = _mm_cvttps_epi32(_mm_max_ps(_mm_mul_ps(res, v255), zero));
+                            __m128i i16 = _mm_packs_epi32(i32, i32);
+                            __m128i u8  = _mm_packus_epi16(i16, i16);
+                            int packed = _mm_cvtsi128_si32(u8);
+                            std::memcpy(dp, &packed, 4);
+                        }
+#else
+                        constexpr float kScale = static_cast<float>(1.0 / 255.0);
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                        {
+                            const int cMin = colSamples[output_col].min * 4;
+                            const int cMax = colSamples[output_col].max * 4;
+                            const float cw0 = colW0[output_col];
+                            const float cw1 = colW1[output_col];
+                            const unsigned char* p00 = rowMin + cMin;
+                            const unsigned char* p10 = rowMin + cMax;
+                            const unsigned char* p01 = rowMax + cMin;
+                            const unsigned char* p11 = rowMax + cMax;
+                            unsigned char* dp = dstRow + output_col * 4;
+                            for (int ch = 0; ch < 4; ++ch)
+                            {
+                                const float r1 = (p00[ch] * kScale) * cw0 + (p10[ch] * kScale) * cw1;
+                                const float r2 = (p01[ch] * kScale) * cw0 + (p11[ch] * kScale) * cw1;
+                                dp[ch] = static_cast<unsigned char>((r1 * rw0 + r2 * rw1) * 255.0);
+                            }
+                        }
+#endif
                     }
+                }
+            }
+        }
+        else if (sameRGB8)
+        {
+            const unsigned srcRowBytes = input->getRowStepInBytes();
+            const unsigned srcImgBytes = input->getImageSizeInBytes();
+            const unsigned dstRowBytes = mipmapLevel == 0 ?
+                output->getRowStepInBytes() : (output->getRowStepInBytes() >> mipmapLevel);
+            const unsigned dstImgBytes = mipmapLevel == 0 ?
+                output->getImageSizeInBytes() : (output->getImageSizeInBytes() >> mipmapLevel);
+            unsigned char* dstBase = mipmapLevel == 0 ? output->data() : output->getMipmapData(mipmapLevel);
+            const unsigned char* srcBase = input->data();
 
-                    write( color, output_col, output_row, layer, mipmapLevel ); // write to target mip level
+            for (int layer = 0; layer < input->r(); ++layer)
+            {
+                const unsigned char* srcLayer = srcBase + layer * srcImgBytes;
+                unsigned char* dstLayer = dstBase + layer * dstImgBytes;
+
+                for (unsigned int output_row = 0; output_row < out_t; ++output_row)
+                {
+                    const ResizeSample& row = rowSamples[output_row];
+                    unsigned char* dstRow = dstLayer + output_row * dstRowBytes;
+
+                    if (!bilinear)
+                    {
+                        const unsigned char* srcRow = srcLayer + row.nearest * srcRowBytes;
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                        {
+                            const unsigned char* sp = srcRow + colSamples[output_col].nearest * 3;
+                            unsigned char* dp = dstRow + output_col * 3;
+                            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                        }
+                    }
+                    else
+                    {
+                        const unsigned char* rowMin = srcLayer + row.min * srcRowBytes;
+                        const unsigned char* rowMax = srcLayer + row.max * srcRowBytes;
+                        const bool exactRow = (row.max == row.min);
+                        const float rw0 = exactRow ? 1.0f : static_cast<float>(row.weight0);
+                        const float rw1 = exactRow ? 0.0f : static_cast<float>(row.weight1);
+
+                        constexpr float kScale = static_cast<float>(1.0 / 255.0);
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                        {
+                            const ResizeSample& col = colSamples[output_col];
+                            const unsigned char* p00 = rowMin + col.min * 3;
+                            const unsigned char* p10 = rowMin + col.max * 3;
+                            const unsigned char* p01 = rowMax + col.min * 3;
+                            const unsigned char* p11 = rowMax + col.max * 3;
+                            const bool exactCol = (col.max == col.min);
+                            const float cw0 = exactCol ? 1.0f : static_cast<float>(col.weight0);
+                            const float cw1 = exactCol ? 0.0f : static_cast<float>(col.weight1);
+                            unsigned char* dp = dstRow + output_col * 3;
+                            for (int ch = 0; ch < 3; ++ch)
+                            {
+                                const float r1 = (p00[ch] * kScale) * cw0 + (p10[ch] * kScale) * cw1;
+                                const float r2 = (p01[ch] * kScale) * cw0 + (p11[ch] * kScale) * cw1;
+                                dp[ch] = static_cast<unsigned char>((r1 * rw0 + r2 * rw1) * 255.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else if (sameR32F)
+        {
+            const unsigned srcRowBytes = input->getRowStepInBytes();
+            const unsigned srcImgBytes = input->getImageSizeInBytes();
+            const unsigned dstRowBytes = mipmapLevel == 0 ?
+                output->getRowStepInBytes() : (output->getRowStepInBytes() >> mipmapLevel);
+            const unsigned dstImgBytes = mipmapLevel == 0 ?
+                output->getImageSizeInBytes() : (output->getImageSizeInBytes() >> mipmapLevel);
+            unsigned char* dstBase = mipmapLevel == 0 ? output->data() : output->getMipmapData(mipmapLevel);
+            const unsigned char* srcBase = input->data();
+
+            for (int layer = 0; layer < input->r(); ++layer)
+            {
+                const unsigned char* srcLayer = srcBase + layer * srcImgBytes;
+                unsigned char* dstLayer = dstBase + layer * dstImgBytes;
+
+                for (unsigned int output_row = 0; output_row < out_t; ++output_row)
+                {
+                    const ResizeSample& row = rowSamples[output_row];
+                    float* dstRow = reinterpret_cast<float*>(dstLayer + output_row * dstRowBytes);
+
+                    if (!bilinear)
+                    {
+                        const float* srcRow = reinterpret_cast<const float*>(srcLayer + row.nearest * srcRowBytes);
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                            dstRow[output_col] = srcRow[colSamples[output_col].nearest];
+                    }
+                    else
+                    {
+                        const float* rowMin = reinterpret_cast<const float*>(srcLayer + row.min * srcRowBytes);
+                        const float* rowMax = reinterpret_cast<const float*>(srcLayer + row.max * srcRowBytes);
+                        const bool exactRow = (row.max == row.min);
+                        const float rw0 = exactRow ? 1.0f : static_cast<float>(row.weight0);
+                        const float rw1 = exactRow ? 0.0f : static_cast<float>(row.weight1);
+                        for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                        {
+                            const ResizeSample& col = colSamples[output_col];
+                            const bool exactCol = (col.max == col.min);
+                            const float cw0 = exactCol ? 1.0f : static_cast<float>(col.weight0);
+                            const float cw1 = exactCol ? 0.0f : static_cast<float>(col.weight1);
+                            const float r1 = rowMin[col.min] * cw0 + rowMin[col.max] * cw1;
+                            const float r2 = rowMax[col.min] * cw0 + rowMax[col.max] * cw1;
+                            dstRow[output_col] = r1 * rw0 + r2 * rw1;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (int layer = 0; layer < input->r(); ++layer)
+            {
+                for (unsigned int output_row = 0; output_row < out_t; ++output_row)
+                {
+                    const ResizeSample& row = rowSamples[output_row];
+                    const bool exactRow = (row.max == row.min);
+
+                    for (unsigned int output_col = 0; output_col < out_s; ++output_col)
+                    {
+                        const ResizeSample& col = colSamples[output_col];
+
+                        if (bilinear)
+                        {
+                            const bool exactCol = (col.max == col.min);
+                            if (exactCol && exactRow)
+                            {
+                                read(color, col.min, row.min, layer);
+                            }
+                            else if (exactCol)
+                            {
+                                osg::Vec4 llColor = read(col.min, row.min, layer);
+                                osg::Vec4 ulColor = read(col.min, row.max, layer);
+                                color = llColor * row.weight0 + ulColor * row.weight1;
+                            }
+                            else if (exactRow)
+                            {
+                                osg::Vec4 llColor = read(col.min, row.min, layer);
+                                osg::Vec4 lrColor = read(col.max, row.min, layer);
+                                color = llColor * col.weight0 + lrColor * col.weight1;
+                            }
+                            else
+                            {
+                                osg::Vec4 llColor = read(col.min, row.min, layer);
+                                osg::Vec4 lrColor = read(col.max, row.min, layer);
+                                osg::Vec4 ulColor = read(col.min, row.max, layer);
+                                osg::Vec4 urColor = read(col.max, row.max, layer);
+                                osg::Vec4 r1 = llColor * col.weight0 + lrColor * col.weight1;
+                                osg::Vec4 r2 = ulColor * col.weight0 + urColor * col.weight1;
+                                color = r1 * row.weight0 + r2 * row.weight1;
+                            }
+                        }
+                        else
+                        {
+                            read(color, col.nearest, row.nearest, layer);
+                        }
+
+                        write(color, output_col, output_row, layer, mipmapLevel);
+                    }
                 }
             }
         }
@@ -558,6 +919,134 @@ ImageUtils::bicubicUpsample(const osg::Image* source,
     int s_off = quadrant == 0 || quadrant == 2 ? 0 : source->s()-width;
     int t_off = quadrant == 2 || quadrant == 3 ? 0 : source->t()-height;
 
+    const int targetS = target->s();
+    const int targetT = target->t();
+
+    struct CosWeight { int i0, i1; float w0, w1; };
+    std::vector<CosWeight> sWeights(targetS);
+    for (int s = 2; s < targetS - 2; s += 2)
+    {
+        int offset = (s - 1) % stride;
+        int s0 = osg::maximum(s - offset, 0);
+        int s1 = osg::minimum(s0 + (int)stride, targetS - 1);
+        double mu = (double)offset / (double)(s1 - s0);
+        double mu2 = (1.0 - std::cos(mu * osg::PI)) * 0.5;
+        sWeights[s] = { s0, s1, static_cast<float>(1.0 - mu2), static_cast<float>(mu2) };
+    }
+    std::vector<CosWeight> tWeights(targetT);
+    for (int t = 2; t < targetT - 2; t += 2)
+    {
+        int offset = (t - 1) % stride;
+        int t0 = osg::maximum(t - offset, 0);
+        int t1 = osg::minimum(t0 + (int)stride, targetT - 1);
+        double mu = (double)offset / (double)(t1 - t0);
+        double mu2 = (1.0 - std::cos(mu * osg::PI)) * 0.5;
+        tWeights[t] = { t0, t1, static_cast<float>(1.0 - mu2), static_cast<float>(mu2) };
+    }
+
+    if (source->getPixelFormat() == GL_RGBA && source->getDataType() == GL_UNSIGNED_BYTE &&
+        target->getPixelFormat() == GL_RGBA && target->getDataType() == GL_UNSIGNED_BYTE)
+    {
+        const unsigned char* srcBase = source->data();
+        unsigned char* dstBase = target->data();
+        const unsigned srcRow = source->getRowStepInBytes();
+        const unsigned dstRow = target->getRowStepInBytes();
+
+        // copy the main box (odd cells)
+        for (int t = 1; t < height - 1; ++t)
+        {
+            const unsigned char* sr = srcBase + (t_off + t) * srcRow;
+            unsigned char* dr = dstBase + ((t - 1) * 2 + 1) * dstRow;
+            for (int s = 1; s < width - 1; ++s)
+                std::memcpy(dr + ((s - 1) * 2 + 1) * 4, sr + (s_off + s) * 4, 4);
+        }
+
+        // corners
+        std::memcpy(dstBase, srcBase + t_off * srcRow + s_off * 4, 4);
+        std::memcpy(dstBase + (targetS - 1) * 4, srcBase + t_off * srcRow + (s_off + width - 1) * 4, 4);
+        std::memcpy(dstBase + (targetT - 1) * dstRow, srcBase + (t_off + height - 1) * srcRow + s_off * 4, 4);
+        std::memcpy(dstBase + (targetT - 1) * dstRow + (targetS - 1) * 4,
+            srcBase + (t_off + height - 1) * srcRow + (s_off + width - 1) * 4, 4);
+
+        // border intermediate cells
+        const unsigned char* srcTop = srcBase + t_off * srcRow;
+        const unsigned char* srcBot = srcBase + (t_off + height - 1) * srcRow;
+        unsigned char* dstBot = dstBase + (targetT - 1) * dstRow;
+        for (int s = 1; s < width - 1; ++s)
+        {
+            const int ds = ((s - 1) * 2 + 1) * 4;
+            std::memcpy(dstBase + ds, srcTop + (s_off + s) * 4, 4);
+            std::memcpy(dstBot + ds, srcBot + (s_off + s) * 4, 4);
+        }
+        for (int t = 1; t < height - 1; ++t)
+        {
+            const unsigned char* sr = srcBase + (t_off + t) * srcRow;
+            unsigned char* dr = dstBase + ((t - 1) * 2 + 1) * dstRow;
+            std::memcpy(dr, sr + s_off * 4, 4);
+            std::memcpy(dr + (targetS - 1) * 4, sr + (s_off + width - 1) * 4, 4);
+        }
+
+        // interpolate missing columns (row-major)
+        for (int t = 0; t < targetT; )
+        {
+            unsigned char* dr = dstBase + t * dstRow;
+            for (int s = 2; s < targetS - 2; s += 2)
+            {
+                const CosWeight& sw = sWeights[s];
+                const unsigned char* p1 = dr + sw.i0 * 4;
+                const unsigned char* p2 = dr + sw.i1 * 4;
+                unsigned char* dp = dr + s * 4;
+                for (int c = 0; c < 4; ++c)
+                    dp[c] = static_cast<unsigned char>(p1[c] * sw.w0 + p2[c] * sw.w1);
+            }
+            if (t == 0 || t == targetT - 2) t += 1; else t += 2;
+        }
+
+        // interpolate odd rows (row-major)
+        for (int t = 2; t < targetT - 2; t += 2)
+        {
+            const CosWeight& tw = tWeights[t];
+            const unsigned char* r0 = dstBase + tw.i0 * dstRow;
+            const unsigned char* r1 = dstBase + tw.i1 * dstRow;
+            unsigned char* dr = dstBase + t * dstRow;
+            for (int s = 0; s < targetS; )
+            {
+                const unsigned char* p1 = r0 + s * 4;
+                const unsigned char* p2 = r1 + s * 4;
+                unsigned char* dp = dr + s * 4;
+                for (int c = 0; c < 4; ++c)
+                    dp[c] = static_cast<unsigned char>(p1[c] * tw.w0 + p2[c] * tw.w1);
+                if (s == 0 || s == targetS - 2) s += 1; else s += 2;
+            }
+        }
+
+        // interpolate centers (row-major)
+        for (int t = 2; t < targetT - 2; t += 2)
+        {
+            const CosWeight& tw = tWeights[t];
+            const unsigned char* r0 = dstBase + tw.i0 * dstRow;
+            const unsigned char* r1 = dstBase + tw.i1 * dstRow;
+            unsigned char* dr = dstBase + t * dstRow;
+            for (int s = 2; s < targetS - 2; s += 2)
+            {
+                const CosWeight& sw = sWeights[s];
+                const unsigned char* p1 = dr + sw.i0 * 4;
+                const unsigned char* p2 = dr + sw.i1 * 4;
+                const unsigned char* p3 = r0 + s * 4;
+                const unsigned char* p4 = r1 + s * 4;
+                unsigned char* dp = dr + s * 4;
+                for (int c = 0; c < 4; ++c)
+                {
+                    float v1 = p1[c] * sw.w0 + p2[c] * sw.w1;
+                    float v2 = p3[c] * tw.w0 + p4[c] * tw.w1;
+                    dp[c] = static_cast<unsigned char>((v1 + v2) * 0.5f);
+                }
+            }
+        }
+
+        return true;
+    }
+
     ImageUtils::PixelReader readSource(source);
     ImageUtils::PixelWriter writeTarget(target);
     ImageUtils::PixelReader readTarget(target);
@@ -574,91 +1063,64 @@ ImageUtils::bicubicUpsample(const osg::Image* source,
 
     // copy the corner border cells.
     writeTarget(readSource(s_off, t_off), 0, 0); // upper left.
-    writeTarget(readSource(s_off + width - 1, t_off), target->s()-1, 0);
-    writeTarget(readSource(s_off, t_off + height - 1), 0, target->t()-1);
-    writeTarget(readSource(s_off + width - 1, t_off + height - 1), target->s() - 1, target->t() - 1);
+    writeTarget(readSource(s_off + width - 1, t_off), targetS - 1, 0);
+    writeTarget(readSource(s_off, t_off + height - 1), 0, targetT - 1);
+    writeTarget(readSource(s_off + width - 1, t_off + height - 1), targetS - 1, targetT - 1);
 
     // copy the border intermediate cells.
     for (int s=1; s<width-1; ++s) // top/bottom:
     {
         writeTarget(readSource(s_off+s, t_off), (s-1)*2+1, 0);
-        writeTarget(readSource(s_off+s, t_off + height - 1), (s-1)*2+1, target->t()-1);
+        writeTarget(readSource(s_off+s, t_off + height - 1), (s-1)*2+1, targetT - 1);
     }
     for (int t = 1; t < height-1; ++t) // left/right:
     {
         writeTarget(readSource(s_off, t_off+t), 0, (t-1)*2+1);
-        writeTarget(readSource(s_off + width - 1, t_off + t), target->s()-1, (t-1)*2+1);
+        writeTarget(readSource(s_off + width - 1, t_off + t), targetS - 1, (t-1)*2+1);
     }
 
-    // now interpolate the missing columns, including the border cells.
-    for (int s = 2; s<target->s()-2; s += 2)
+    // now interpolate the missing columns, including the border cells (row-major).
+    for (int t = 0; t < targetT; )
     {
-        for (int t = 0; t < target->t(); )
+        for (int s = 2; s < targetS - 2; s += 2)
         {
-            int offset = (s-1) % stride; // the minus1 accounts for the border
-            int s0 = osg::maximum(s - offset, 0);
-            int s1 = osg::minimum(s0 + (int)stride, target->s()-1);
-            double mu = (double)offset / (double)(s1-s0);
-            osg::Vec4 p1 = readTarget(s0, t);
-            osg::Vec4 p2 = readTarget(s1, t);
-            double mu2 = (1.0 - cos(mu*osg::PI))*0.5;
-            osg::Vec4 v = (p1*(1.0-mu2)) + (p2*mu2);
-            writeTarget(v, s, t);
+            const CosWeight& sw = sWeights[s];
+            osg::Vec4 p1 = readTarget(sw.i0, t);
+            osg::Vec4 p2 = readTarget(sw.i1, t);
+            writeTarget(p1 * sw.w0 + p2 * sw.w1, s, t);
+        }
+        if (t == 0 || t == targetT - 2) t += 1; else t += 2;
+    }
 
-            if (t == 0 || t == target->t()-2) t+=1; else t+=2;
+    // next interpolate the odd numbered rows (row-major).
+    for (int t = 2; t < targetT - 2; t += 2)
+    {
+        const CosWeight& tw = tWeights[t];
+        for (int s = 0; s < targetS; )
+        {
+            osg::Vec4 p1 = readTarget(s, tw.i0);
+            osg::Vec4 p2 = readTarget(s, tw.i1);
+            writeTarget(p1 * tw.w0 + p2 * tw.w1, s, t);
+            if (s == 0 || s == targetS - 2) s += 1; else s += 2;
         }
     }
 
-    // next interpolate the odd numbered rows
-    for (int s = 0; s < target->s();)
+    // then interpolate the centers (row-major).
+    for (int t = 2; t < targetT - 2; t += 2)
     {
-        for (int t = 2; t<target->t()-2; t += 2)
+        const CosWeight& tw = tWeights[t];
+        for (int s = 2; s < targetS - 2; s += 2)
         {
-            int offset = (t-1) % stride; // the minus1 accounts for the border
-            int t0 = osg::maximum(t - offset, 0);
-            int t1 = osg::minimum(t0 + (int)stride, target->t()-1);
-            double mu = (double)offset / double(t1-t0);
+            const CosWeight& sw = sWeights[s];
+            osg::Vec4 p1 = readTarget(sw.i0, t);
+            osg::Vec4 p2 = readTarget(sw.i1, t);
+            osg::Vec4 v1 = p1 * sw.w0 + p2 * sw.w1;
 
-            osg::Vec4 p1 = readTarget(s, t0);
-            osg::Vec4 p2 = readTarget(s, t1);
-            double mu2 = (1.0 - cos(mu*osg::PI))*0.5;
-            osg::Vec4 v = (p1*(1.0-mu2)) + (p2*mu2);
-            writeTarget(v, s, t);
-        }
+            osg::Vec4 p3 = readTarget(s, tw.i0);
+            osg::Vec4 p4 = readTarget(s, tw.i1);
+            osg::Vec4 v2 = p3 * tw.w0 + p4 * tw.w1;
 
-        if (s == 0 || s == target->s()-2) s+=1; else s+=2;
-    }
-
-    // then interpolate the centers
-    for (int s = 2; s<target->s()-2; s += 2)
-    {
-        for (int t = 2; t<target->t()-2; t += 2)
-        {
-            int s_offset = (s-1) % stride;
-            int s0 = osg::maximum(s - s_offset, 0);
-            int s1 = osg::minimum(s0 + (int)stride, target->s()-1);
-
-            int t_offset = (t-1) % stride;
-            int t0 = osg::maximum(t - t_offset, 0);
-            int t1 = osg::minimum(t0 + (int)stride, target->t()-1);
-
-            double mu, mu2;
-
-            osg::Vec4 p1 = readTarget(s0, t);
-            osg::Vec4 p2 = readTarget(s1, t);
-            mu = (double)s_offset / (double)(s1-s0);
-            mu2 = (1.0 - cos(mu*osg::PI))*0.5;
-            osg::Vec4 v1 = (p1*(1.0-mu2)) + (p2*mu2);
-
-            osg::Vec4 p3 = readTarget(s, t0);
-            osg::Vec4 p4 = readTarget(s, t1);
-            mu = (double)t_offset / (double)(t1-t0);
-            mu2 = (1.0 - cos(mu*osg::PI))*0.5;
-            osg::Vec4 v2 = (p3*(1.0-mu2)) + (p4*mu2);
-
-            osg::Vec4 v = (v1+v2)*0.5;
-
-            writeTarget(v, s, t);
+            writeTarget((v1 + v2) * 0.5f, s, t);
         }
     }
 
@@ -869,14 +1331,14 @@ ImageUtils::mipmapImageInPlace(osg::Image* input)
 
     input->setMipmapLevels(mipOffsets);
 
-    // now, populate the image levels.
+    // now, populate the image levels from each previous level for O(N) total work.
     for(int level=1; level<numLevels; ++level)
     {
         bool scaled = scaleImageForMipmap(
             input,
-            input->s(),
-            input->t(),
-            input->data(),
+            mipmapDimension(input->s(), level - 1),
+            mipmapDimension(input->t(), level - 1),
+            input->getMipmapData(level - 1),
             mipmapDimension(input->s(), level),
             mipmapDimension(input->t(), level),
             input->getMipmapData(level),
@@ -1159,6 +1621,72 @@ ImageUtils::mix(osg::Image* dest, const osg::Image* src, float a)
     }
 
     a = osg::clampBetween( a, 0.0f, 1.0f );
+
+    // Fast path for RGBA8 + RGBA8 (most common composite case).
+    if (dest->getPixelFormat() == GL_RGBA && dest->getDataType() == GL_UNSIGNED_BYTE &&
+        src->getPixelFormat() == GL_RGBA && src->getDataType() == GL_UNSIGNED_BYTE)
+    {
+        const int sCount = dest->s();
+        const int tCount = dest->t();
+        const int rCount = dest->r();
+        const unsigned dstRowBytes = dest->getRowStepInBytes();
+        const unsigned srcRowBytes = src->getRowStepInBytes();
+        const unsigned dstImgBytes = dest->getImageSizeInBytes();
+        const unsigned srcImgBytes = src->getImageSizeInBytes();
+        const float aScale = a * (1.0f / 255.0f);
+
+        for (int r = 0; r < rCount; ++r)
+        {
+            unsigned char* dstLayer = dest->data() + r * dstImgBytes;
+            const unsigned char* srcLayer = src->data() + r * srcImgBytes;
+            for (int t = 0; t < tCount; ++t)
+            {
+                unsigned char* dp = dstLayer + t * dstRowBytes;
+                const unsigned char* sp = srcLayer + t * srcRowBytes;
+                for (int s = 0; s < sCount; ++s, dp += 4, sp += 4)
+                {
+                    const float sa = aScale * static_cast<float>(sp[3]);
+                    const float invSa = 1.0f - sa;
+                    dp[0] = static_cast<unsigned char>(dp[0] * invSa + sp[0] * sa);
+                    dp[1] = static_cast<unsigned char>(dp[1] * invSa + sp[1] * sa);
+                    dp[2] = static_cast<unsigned char>(dp[2] * invSa + sp[2] * sa);
+                    const float saByte = sa * 255.0f;
+                    dp[3] = static_cast<unsigned char>(saByte > dp[3] ? saByte : dp[3]);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Fast path for RGB8 + RGB8.
+    if (dest->getPixelFormat() == GL_RGB && dest->getDataType() == GL_UNSIGNED_BYTE &&
+        src->getPixelFormat() == GL_RGB && src->getDataType() == GL_UNSIGNED_BYTE)
+    {
+        const int sCount = dest->s();
+        const int tCount = dest->t();
+        const int rCount = dest->r();
+        const unsigned dstRowBytes = dest->getRowStepInBytes();
+        const unsigned srcRowBytes = src->getRowStepInBytes();
+        const unsigned dstImgBytes = dest->getImageSizeInBytes();
+        const unsigned srcImgBytes = src->getImageSizeInBytes();
+        const float invA = 1.0f - a;
+
+        for (int r = 0; r < rCount; ++r)
+        {
+            unsigned char* dstLayer = dest->data() + r * dstImgBytes;
+            const unsigned char* srcLayer = src->data() + r * srcImgBytes;
+            for (int t = 0; t < tCount; ++t)
+            {
+                unsigned char* dp = dstLayer + t * dstRowBytes;
+                const unsigned char* sp = srcLayer + t * srcRowBytes;
+                const int bytes = sCount * 3;
+                for (int i = 0; i < bytes; ++i)
+                    dp[i] = static_cast<unsigned char>(dp[i] * invA + sp[i] * a);
+            }
+        }
+        return true;
+    }
+
     bool srcHasAlpha = hasAlphaChannel(src);
     bool destHasAlpha = hasAlphaChannel(dest);
 
@@ -1271,32 +1799,40 @@ ImageUtils::isPowerOfTwo(const osg::Image* image)
 osg::Image*
 ImageUtils::createSharpenedImage( const osg::Image* input )
 {
-    int filter[9] = { 0, -1, 0, -1, 5, -1, 0, -1, 0 };
     osg::Image* output = ImageUtils::cloneImage(input);
-    for( int r=0; r<input->r(); ++r)
+    const int width = input->s();
+    const int height = input->t();
+    const int depth = input->r();
+    if (width < 3 || height < 3)
+        return output;
+
+    const unsigned rowBytes = input->getRowStepInBytes();
+    const unsigned imgBytes = input->getImageSizeInBytes();
+    const unsigned outRowBytes = output->getRowStepInBytes();
+    const unsigned outImgBytes = output->getImageSizeInBytes();
+    const int innerBytes = (width - 2) * 4;
+
+    // Filter {0,-1,0, -1,5,-1, 0,-1,0}: 5*center - (up + down + left + right).
+    for (int r = 0; r < depth; ++r)
     {
-        for( int t=1; t<input->t()-1; t++ )
+        const unsigned char* srcLayer = input->data() + r * imgBytes;
+        unsigned char* dstLayer = output->data() + r * outImgBytes;
+
+        for (int t = 1; t < height - 1; ++t)
         {
-            for( int s=1; s<input->s()-1; s++ )
+            const unsigned char* rowPrev = srcLayer + (t - 1) * rowBytes + 4;
+            const unsigned char* rowCurr = srcLayer + t * rowBytes + 4;
+            const unsigned char* rowNext = srcLayer + (t + 1) * rowBytes + 4;
+            unsigned char* dst = dstLayer + t * outRowBytes + 4;
+
+            for (int i = 0; i < innerBytes; ++i)
             {
-                int pixels[9] = {
-                    *(int*)input->data(s-1,t-1,r), *(int*)input->data(s,t-1,r), *(int*)input->data(s+1,t-1,r),
-                    *(int*)input->data(s-1,t  ,r), *(int*)input->data(s,t  ,r), *(int*)input->data(s+1,t  ,r),
-                    *(int*)input->data(s-1,t+1,r), *(int*)input->data(s,t+1,r), *(int*)input->data(s+1,t+1,r) };
-
-                int shifts[4] = { 0, 8, 16, 24 };
-
-                for( int c=0; c<4; c++ ) // components
-                {
-                    int mask = 0xff << shifts[c];
-                    int sum = 0;
-                    for( int i=0; i<9; i++ )
-                    {
-                        sum += ((pixels[i] & mask) >> shifts[c]) * filter[i];
-                    }
-                    sum = sum > 255? 255 : sum < 0? 0 : sum;
-                    output->data(s,t,r)[c] = sum;
-                }
+                int sum = 5 * static_cast<int>(rowCurr[i])
+                    - static_cast<int>(rowPrev[i])
+                    - static_cast<int>(rowNext[i])
+                    - static_cast<int>(rowCurr[i - 4])
+                    - static_cast<int>(rowCurr[i + 4]);
+                dst[i] = static_cast<unsigned char>(sum > 255 ? 255 : (sum < 0 ? 0 : sum));
             }
         }
     }
@@ -1336,22 +1872,44 @@ ImageUtils::createEmptyImage(unsigned int s, unsigned int t, unsigned int r)
 
 namespace
 {
-    // Fast path isEmptyImage that works directly on an GL_RGBA GL_UNSIGNED_BYTE image.
+    //! Fast SSE2/direct-pointer check that all alpha values in an RGBA8/BGRA8 image are <= alphaThreshold.
     static bool isEmptyRGBA(const osg::Image* image, unsigned char alphaThreshold)
     {
-        const unsigned char* ptr = image->data();
+        const int width = image->s();
+        const int height = image->t();
+        const int depth = image->r();
+        const unsigned rowBytes = image->getRowStepInBytes();
+        const unsigned imgBytes = image->getImageSizeInBytes();
+        const unsigned char* base = image->data();
 
-        unsigned int numPixels = image->s() * image->t();
-
-        for (unsigned int i = 0; i < numPixels; ++i)
+#ifdef OSGEARTH_HAVE_SSE2
+        // Alpha sits in byte 3 of every 4-byte pixel; saturate-subtracting (alphaThreshold in byte 3, 255 in RGB)
+        // yields a non-zero byte iff any pixel's alpha > alphaThreshold.
+        const __m128i threshMask = _mm_set1_epi32(static_cast<int>(
+            (static_cast<unsigned int>(alphaThreshold) << 24) | 0x00FFFFFFu));
+        const __m128i zero = _mm_setzero_si128();
+#endif
+        for (int r = 0; r < depth; ++r)
         {
-            unsigned char r = *ptr++;
-            unsigned char g = *ptr++;
-            unsigned char b = *ptr++;
-            unsigned char a = *ptr++;
-            if (a > alphaThreshold)
+            const unsigned char* layer = base + r * imgBytes;
+            for (int t = 0; t < height; ++t)
             {
-                return false;
+                const unsigned char* ptr = layer + t * rowBytes;
+                int s = 0;
+#ifdef OSGEARTH_HAVE_SSE2
+                for (; s + 4 <= width; s += 4, ptr += 16)
+                {
+                    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+                    __m128i excess = _mm_subs_epu8(v, threshMask);
+                    if (_mm_movemask_epi8(_mm_cmpeq_epi8(excess, zero)) != 0xFFFF)
+                        return false;
+                }
+#endif
+                for (; s < width; ++s, ptr += 4)
+                {
+                    if (ptr[3] > alphaThreshold)
+                        return false;
+                }
             }
         }
         return true;
@@ -1364,8 +1922,9 @@ ImageUtils::isEmptyImage(const osg::Image* image, float alphaThreshold)
     if ( !hasAlphaChannel(image) || !PixelReader::supports(image) )
         return false;
 
-    // Use the fast path RGBA function 
-    if (image->getPixelFormat() == GL_RGBA && image->getDataType() == GL_UNSIGNED_BYTE)
+    // Use the fast path RGBA/BGRA function
+    if ((image->getPixelFormat() == GL_RGBA || image->getPixelFormat() == GL_BGRA) &&
+        image->getDataType() == GL_UNSIGNED_BYTE)
     {
         return isEmptyRGBA(image, (unsigned char)(alphaThreshold * 255.0f));
     }
@@ -1399,6 +1958,61 @@ ImageUtils::isSingleColorImage(const osg::Image* image, float threshold)
 {
     if ( !PixelReader::supports(image) )
         return false;
+
+    if ((image->getPixelFormat() == GL_RGBA || image->getPixelFormat() == GL_BGRA) &&
+        image->getDataType() == GL_UNSIGNED_BYTE &&
+        image->s() > 0 && image->t() > 0 && image->r() > 0)
+    {
+        const int width = image->s();
+        const int height = image->t();
+        const int depth = image->r();
+        const unsigned rowBytes = image->getRowStepInBytes();
+        const unsigned imgBytes = image->getImageSizeInBytes();
+        const unsigned char* base = image->data();
+        // Match fabs(byte/255.0f - ref/255.0f) > threshold -> |byte - ref| > floor(threshold * 255.0f)
+        const int maxDiff = threshold < 0.0f ? -1 :
+            (threshold >= 1.0f ? 255 : static_cast<int>(std::floor(threshold * 255.0f + 1e-6f)));
+        if (maxDiff < 0)
+            return false;
+
+        int refPacked;
+        std::memcpy(&refPacked, base, 4);
+#ifdef OSGEARTH_HAVE_SSE2
+        const __m128i vRef = _mm_set1_epi32(refPacked);
+        const __m128i vDiff = _mm_set1_epi8(static_cast<char>(maxDiff));
+        const __m128i zero = _mm_setzero_si128();
+#endif
+        for (int r = 0; r < depth; ++r)
+        {
+            const unsigned char* layer = base + r * imgBytes;
+            for (int t = 0; t < height; ++t)
+            {
+                const unsigned char* ptr = layer + t * rowBytes;
+                int s = 0;
+#ifdef OSGEARTH_HAVE_SSE2
+                for (; s + 4 <= width; s += 4, ptr += 16)
+                {
+                    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+                    __m128i absDiff = _mm_or_si128(_mm_subs_epu8(v, vRef), _mm_subs_epu8(vRef, v));
+                    __m128i over = _mm_subs_epu8(absDiff, vDiff);
+                    if (_mm_movemask_epi8(_mm_cmpeq_epi8(over, zero)) != 0xFFFF)
+                        return false;
+                }
+#endif
+                for (; s < width; ++s, ptr += 4)
+                {
+                    if (std::abs(int(ptr[0]) - int(base[0])) > maxDiff ||
+                        std::abs(int(ptr[1]) - int(base[1])) > maxDiff ||
+                        std::abs(int(ptr[2]) - int(base[2])) > maxDiff ||
+                        std::abs(int(ptr[3]) - int(base[3])) > maxDiff)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
 
     PixelReader read(image);
 
@@ -1517,6 +2131,70 @@ ImageUtils::replaceNoDataValues(osg::Image*       target,
         xbias = targetBounds.xMin() - referenceBounds.xMin(),
         ybias = targetBounds.yMin() - referenceBounds.yMin();
 
+    // Fast direct float* path for single-channel R32F elevation rasters.
+    if ((target->getPixelFormat() == GL_RED || target->getPixelFormat() == GL_LUMINANCE) &&
+        target->getDataType() == GL_FLOAT &&
+        (reference->getPixelFormat() == GL_RED || reference->getPixelFormat() == GL_LUMINANCE) &&
+        reference->getDataType() == GL_FLOAT &&
+        target->r() == 1 && reference->r() == 1)
+    {
+        const int ts = target->s();
+        const int tt = target->t();
+        const int rs = reference->s();
+        const int rt = reference->t();
+        const unsigned tRowBytes = target->getRowStepInBytes();
+        const unsigned rRowBytes = reference->getRowStepInBytes();
+        unsigned char* tBase = target->data();
+        const unsigned char* rBase = reference->data();
+
+        // Exact-aligned fast path when bounds and dimensions match.
+        if (ts == rs && tt == rt && xscale == 1.0f && yscale == 1.0f && xbias == 0.0f && ybias == 0.0f)
+        {
+            for (int t = 0; t < tt; ++t)
+            {
+                float* tp = reinterpret_cast<float*>(tBase + t * tRowBytes);
+                const float* rp = reinterpret_cast<const float*>(rBase + t * rRowBytes);
+                for (int s = 0; s < ts; ++s)
+                {
+                    if (tp[s] == NO_DATA_VALUE)
+                        tp[s] = rp[s];
+                }
+            }
+            return true;
+        }
+
+        const float invTs = ts > 1 ? 1.0f / static_cast<float>(ts - 1) : 0.0f;
+        const float invTt = tt > 1 ? 1.0f / static_cast<float>(tt - 1) : 0.0f;
+        const float maxRS = static_cast<float>(rs - 1);
+        const float maxRT = static_cast<float>(rt - 1);
+        for (int t = 0; t < tt; ++t)
+        {
+            float* tp = reinterpret_cast<float*>(tBase + t * tRowBytes);
+            const float v = std::max(0.0f, std::min(1.0f, yscale * (static_cast<float>(t) * invTt) + ybias));
+            const float rf = v * maxRT;
+            const int r0 = std::max(static_cast<int>(std::floor(rf)), 0);
+            const int r1 = std::min(r0 + 1, rt - 1);
+            const float tmix = r0 < r1 ? (rf - static_cast<float>(r0)) : 0.0f;
+            const float* rRow0 = reinterpret_cast<const float*>(rBase + r0 * rRowBytes);
+            const float* rRow1 = reinterpret_cast<const float*>(rBase + r1 * rRowBytes);
+            for (int s = 0; s < ts; ++s)
+            {
+                if (tp[s] == NO_DATA_VALUE)
+                {
+                    const float u = std::max(0.0f, std::min(1.0f, xscale * (static_cast<float>(s) * invTs) + xbias));
+                    const float sf = u * maxRS;
+                    const int s0 = std::max(static_cast<int>(std::floor(sf)), 0);
+                    const int s1 = std::min(s0 + 1, rs - 1);
+                    const float smix = s0 < s1 ? (sf - static_cast<float>(s0)) : 0.0f;
+                    const float top = rRow0[s0] * (1.0f - smix) + rRow0[s1] * smix;
+                    const float bot = rRow1[s0] * (1.0f - smix) + rRow1[s1] * smix;
+                    tp[s] = top * (1.0f - tmix) + bot * tmix;
+                }
+            }
+        }
+        return true;
+    }
+
     PixelReader readTarget(target);
     PixelWriter writeTarget(target);
     PixelReader readReference(reference);
@@ -1530,24 +2208,6 @@ ImageUtils::replaceNoDataValues(osg::Image*       target,
             writeTarget(refValue, i);
         }
     });
-
-    for (int r = 0; r < target->r(); ++r)
-    {
-        for (int s = 0; s < target->s(); ++s)
-        {
-            for (int t = 0; t < target->t(); ++t)
-            {
-                osg::Vec4f pixel = readTarget(s, t);
-                if (pixel.r() == NO_DATA_VALUE)
-                {
-                    float nx = (float)s / (float)(target->s() - 1);
-                    float ny = (float)t / (float)(target->t() - 1);
-                    osg::Vec4f refValue = readReference(xscale * nx + xbias, yscale * ny + ybias);
-                    writeTarget(refValue, s, t, r);
-                }
-            }
-        }
-    }
 
     return true;
 }
@@ -1575,46 +2235,171 @@ ImageUtils::convert(const osg::Image* image, GLenum pixelFormat, GLenum dataType
         return cloneImage(image);
     }
 
-    // Fast conversion if possible : RGB8 to RGBA8
-    if ( dataType == GL_UNSIGNED_BYTE && pixelFormat == GL_RGBA && image->getDataType() == GL_UNSIGNED_BYTE && image->getPixelFormat() == GL_RGB)
+    // Fast conversions for common GL_UNSIGNED_BYTE formats (respecting row strides and 3D depth).
+    if (dataType == GL_UNSIGNED_BYTE && image->getDataType() == GL_UNSIGNED_BYTE)
     {
-        // Do fast conversion
-        osg::Image* result = new osg::Image();
-        result->allocateImage(image->s(), image->t(), image->r(), GL_RGBA, GL_UNSIGNED_BYTE);
-        result->setInternalTextureFormat(GL_RGBA8);
+        const GLenum srcFmt = image->getPixelFormat();
+        const int width = image->s();
+        const int height = image->t();
+        const int depth = image->r();
+        const unsigned srcRowBytes = image->getRowStepInBytes();
+        const unsigned srcImgBytes = image->getImageSizeInBytes();
+        const unsigned char* srcBase = image->data();
 
-        const unsigned char* pSrcData = image->data();
-        unsigned char* pDstData = result->data();
-        int srcIndex = 0;
-        int dstIndex = 0;
-
-        // Convert all pixels except last one by reading 32bits chunks
-        for (int i=0; i<image->t()*image->s()*image->r()-1; i++)
+        // RGB8 -> RGBA8
+        if (srcFmt == GL_RGB && pixelFormat == GL_RGBA)
         {
-            unsigned int srcValue = *((const unsigned int*) (pSrcData + srcIndex)) | 0xFF000000;
-            *((unsigned int*) (pDstData + dstIndex)) = srcValue;
+            osg::Image* result = new osg::Image();
+            result->allocateImage(width, height, depth, GL_RGBA, GL_UNSIGNED_BYTE);
+            result->setInternalTextureFormat(GL_RGB8A_INTERNAL);
+            const unsigned dstRowBytes = result->getRowStepInBytes();
+            const unsigned dstImgBytes = result->getImageSizeInBytes();
+            unsigned char* dstBase = result->data();
 
-            srcIndex += 3;
-            dstIndex += 4;
+            for (int r = 0; r < depth; ++r)
+            {
+                const unsigned char* srcLayer = srcBase + r * srcImgBytes;
+                unsigned char* dstLayer = dstBase + r * dstImgBytes;
+                for (int t = 0; t < height; ++t)
+                {
+                    const unsigned char* sp = srcLayer + t * srcRowBytes;
+                    unsigned char* dp = dstLayer + t * dstRowBytes;
+                    int s = 0;
+                    // Read 4 bytes safely while at least 4 bytes remain in the source row.
+                    for (; s < width - 1; ++s, sp += 3, dp += 4)
+                    {
+                        unsigned int val;
+                        std::memcpy(&val, sp, 4);
+                        val |= 0xFF000000u;
+                        std::memcpy(dp, &val, 4);
+                    }
+                    if (s < width)
+                    {
+                        dp[0] = sp[0];
+                        dp[1] = sp[1];
+                        dp[2] = sp[2];
+                        dp[3] = 0xFFu;
+                    }
+                }
+            }
+            return result;
         }
 
-        // Convert last pixel
-        pDstData[dstIndex + 0] = pSrcData[srcIndex + 0];
-        pDstData[dstIndex + 1] = pSrcData[srcIndex + 1];
-        pDstData[dstIndex + 2] = pSrcData[srcIndex + 2];
-        pDstData[dstIndex + 3] = 0xFF;
+        // RGBA8 -> RGB8 (common for JPEG/MBTiles/TMS tile writing)
+        if (srcFmt == GL_RGBA && pixelFormat == GL_RGB)
+        {
+            osg::Image* result = new osg::Image();
+            result->allocateImage(width, height, depth, GL_RGB, GL_UNSIGNED_BYTE);
+            result->setInternalTextureFormat(GL_RGB8_INTERNAL);
+            const unsigned dstRowBytes = result->getRowStepInBytes();
+            const unsigned dstImgBytes = result->getImageSizeInBytes();
+            unsigned char* dstBase = result->data();
 
-        return result;
+            for (int r = 0; r < depth; ++r)
+            {
+                const unsigned char* srcLayer = srcBase + r * srcImgBytes;
+                unsigned char* dstLayer = dstBase + r * dstImgBytes;
+                for (int t = 0; t < height; ++t)
+                {
+                    const unsigned char* sp = srcLayer + t * srcRowBytes;
+                    unsigned char* dp = dstLayer + t * dstRowBytes;
+                    int s = 0;
+                    // Write 4 bytes at a time while at least 4 destination bytes remain in the row.
+                    for (; s + 4 <= width; s += 4, sp += 16, dp += 12)
+                    {
+                        dp[0]  = sp[0];  dp[1]  = sp[1];  dp[2]  = sp[2];
+                        dp[3]  = sp[4];  dp[4]  = sp[5];  dp[5]  = sp[6];
+                        dp[6]  = sp[8];  dp[7]  = sp[9];  dp[8]  = sp[10];
+                        dp[9]  = sp[12]; dp[10] = sp[13]; dp[11] = sp[14];
+                    }
+                    for (; s < width; ++s, sp += 4, dp += 3)
+                    {
+                        dp[0] = sp[0];
+                        dp[1] = sp[1];
+                        dp[2] = sp[2];
+                    }
+                }
+            }
+            return result;
+        }
+
+        // BGRA8 <-> RGBA8 channel swizzle
+        if ((srcFmt == GL_BGRA && pixelFormat == GL_RGBA) || (srcFmt == GL_RGBA && pixelFormat == GL_BGRA))
+        {
+            osg::Image* result = new osg::Image();
+            result->allocateImage(width, height, depth, pixelFormat, GL_UNSIGNED_BYTE);
+            result->setInternalTextureFormat(pixelFormat == GL_RGBA ? GL_RGB8A_INTERNAL : pixelFormat);
+            const unsigned dstRowBytes = result->getRowStepInBytes();
+            const unsigned dstImgBytes = result->getImageSizeInBytes();
+            unsigned char* dstBase = result->data();
+            for (int r = 0; r < depth; ++r)
+            {
+                const unsigned char* srcLayer = srcBase + r * srcImgBytes;
+                unsigned char* dstLayer = dstBase + r * dstImgBytes;
+                for (int t = 0; t < height; ++t)
+                {
+                    const unsigned char* sp = srcLayer + t * srcRowBytes;
+                    unsigned char* dp = dstLayer + t * dstRowBytes;
+                    for (int s = 0; s < width; ++s, sp += 4, dp += 4)
+                    {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = sp[3];
+                    }
+                }
+            }
+            return result;
+        }
+
+        // RED8 / LUMINANCE8 -> RGBA8 or RGB8
+        if ((srcFmt == GL_RED || srcFmt == GL_LUMINANCE) && (pixelFormat == GL_RGBA || pixelFormat == GL_RGB))
+        {
+            osg::Image* result = new osg::Image();
+            result->allocateImage(width, height, depth, pixelFormat, GL_UNSIGNED_BYTE);
+            result->setInternalTextureFormat(pixelFormat == GL_RGBA ? GL_RGB8A_INTERNAL : GL_RGB8_INTERNAL);
+            const unsigned dstRowBytes = result->getRowStepInBytes();
+            const unsigned dstImgBytes = result->getImageSizeInBytes();
+            unsigned char* dstBase = result->data();
+            const bool isRGBA = (pixelFormat == GL_RGBA);
+
+            for (int r = 0; r < depth; ++r)
+            {
+                const unsigned char* srcLayer = srcBase + r * srcImgBytes;
+                unsigned char* dstLayer = dstBase + r * dstImgBytes;
+                for (int t = 0; t < height; ++t)
+                {
+                    const unsigned char* sp = srcLayer + t * srcRowBytes;
+                    unsigned char* dp = dstLayer + t * dstRowBytes;
+                    if (isRGBA)
+                    {
+                        for (int s = 0; s < width; ++s, dp += 4)
+                        {
+                            const unsigned char v = sp[s];
+                            dp[0] = v; dp[1] = v; dp[2] = v; dp[3] = 0xFFu;
+                        }
+                    }
+                    else
+                    {
+                        for (int s = 0; s < width; ++s, dp += 3)
+                        {
+                            const unsigned char v = sp[s];
+                            dp[0] = v; dp[1] = v; dp[2] = v;
+                        }
+                    }
+                }
+            }
+            return result;
+        }
     }
 
     // Test if generic conversion is possible
     if ( !canConvert(image, pixelFormat, dataType) )
         return 0L;
 
-    // Generic conversion : use PixelVisitor
+    // Generic conversion : use PixelVisitor (every pixel is overwritten below, so no memset needed)
     osg::Image* result = new osg::Image();
     result->allocateImage(image->s(), image->t(), image->r(), pixelFormat, dataType);
-    memset(result->data(), 0, result->getTotalSizeInBytes());
 
     if ( pixelFormat == GL_RGB && dataType == GL_UNSIGNED_BYTE )
         result->setInternalTextureFormat( GL_RGB8_INTERNAL );
@@ -1662,16 +2447,7 @@ ImageUtils::areEquivalent(const osg::Image *lhs, const osg::Image *rhs)
         (lhs->getPacking() == rhs->getPacking()) &&
         (lhs->getImageSizeInBytes() == rhs->getImageSizeInBytes()))
     {
-        unsigned int size = lhs->getImageSizeInBytes();
-        const unsigned char* ptr1 = lhs->data();
-        const unsigned char* ptr2 = rhs->data();
-        for (unsigned int i = 0; i < size; ++i)
-        {
-            if ( *ptr1++ != *ptr2++ )
-                return false;
-        }
-
-        return true;
+        return std::memcmp(lhs->data(), rhs->data(), lhs->getImageSizeInBytes()) == 0;
     }
 
     return false;
@@ -1697,6 +2473,71 @@ ImageUtils::hasTransparency(const osg::Image* image, float threshold)
 {
     if ( !image || !hasAlphaChannel(image) || !PixelReader::supports(image) )
         return false;
+
+    if ((image->getPixelFormat() == GL_RGBA || image->getPixelFormat() == GL_BGRA) &&
+        image->getDataType() == GL_UNSIGNED_BYTE)
+    {
+        if (threshold <= 0.0f)
+            return false;
+        const int width = image->s();
+        const int height = image->t();
+        const int depth = image->r();
+        if (threshold > 1.0f)
+            return width > 0 && height > 0 && depth > 0;
+        const unsigned rowBytes = image->getRowStepInBytes();
+        const unsigned imgBytes = image->getImageSizeInBytes();
+        const unsigned char* base = image->data();
+
+        // Find smallest integer byte value >= threshold * 255.0f; any alpha strictly less is transparent.
+        const int byteThreshold = threshold >= 1.0f ? 255 :
+            static_cast<int>(std::ceil(threshold * 255.0f - 1e-6f));
+        if (byteThreshold <= 0)
+            return false;
+
+#ifdef OSGEARTH_HAVE_SSE2
+        const __m128i alphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        const __m128i vThresh = _mm_set1_epi32(static_cast<int>(static_cast<unsigned int>(byteThreshold) << 24));
+        const __m128i zero = _mm_setzero_si128();
+#endif
+        for (int r = 0; r < depth; ++r)
+        {
+            const unsigned char* layer = base + r * imgBytes;
+            for (int t = 0; t < height; ++t)
+            {
+                const unsigned char* ptr = layer + t * rowBytes;
+                int s = 0;
+#ifdef OSGEARTH_HAVE_SSE2
+                if (byteThreshold == 255)
+                {
+                    for (; s + 4 <= width; s += 4, ptr += 16)
+                    {
+                        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+                        __m128i a = _mm_and_si128(v, alphaMask);
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, alphaMask)) != 0xFFFF)
+                            return true;
+                    }
+                }
+                else
+                {
+                    for (; s + 4 <= width; s += 4, ptr += 16)
+                    {
+                        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+                        // subs_epu8(vThresh, v) is non-zero in byte 3 iff v.a < byteThreshold.
+                        __m128i deficit = _mm_subs_epu8(vThresh, v);
+                        if (_mm_movemask_epi8(_mm_cmpeq_epi8(deficit, zero)) != 0xFFFF)
+                            return true;
+                    }
+                }
+#endif
+                for (; s < width; ++s, ptr += 4)
+                {
+                    if (ptr[3] < byteThreshold)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
 
     PixelReader read(image);
     for( int r=0; r<image->r(); ++r)
@@ -1748,6 +2589,68 @@ ImageUtils::convertToPremultipliedAlpha(osg::Image* image)
 {
     if ( !PixelReader::supports(image) || !PixelWriter::supports(image) )
         return false;
+
+    if ((image->getPixelFormat() == GL_RGBA || image->getPixelFormat() == GL_BGRA) &&
+        image->getDataType() == GL_UNSIGNED_BYTE)
+    {
+        const int width = image->s();
+        const int height = image->t();
+        const int depth = image->r();
+        const unsigned rowBytes = image->getRowStepInBytes();
+        const unsigned imgBytes = image->getImageSizeInBytes();
+        unsigned char* base = image->data();
+
+#ifdef OSGEARTH_HAVE_SSE2
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i alphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        const __m128i rgbMask = _mm_set1_epi32(static_cast<int>(0x00FFFFFFu));
+        const __m128i ones = _mm_set1_epi16(1);
+#endif
+        for (int r = 0; r < depth; ++r)
+        {
+            unsigned char* layer = base + r * imgBytes;
+            for (int t = 0; t < height; ++t)
+            {
+                unsigned char* ptr = layer + t * rowBytes;
+                int s = 0;
+#ifdef OSGEARTH_HAVE_SSE2
+                // Process 4 RGBA/BGRA pixels per iteration; exact integer floor(c * a / 255) via
+                // ((c * a) + 1 + ((c * a) >> 8)) >> 8 (exact for all c, a in [0..255], matching truncation).
+                for (; s + 4 <= width; s += 4, ptr += 16)
+                {
+                    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+                    __m128i lo = _mm_unpacklo_epi8(v, zero); // [r0,g0,b0,a0, r1,g1,b1,a1]
+                    __m128i hi = _mm_unpackhi_epi8(v, zero); // [r2,g2,b2,a2, r3,g3,b3,a3]
+
+                    __m128i aLo = _mm_shufflelo_epi16(lo, _MM_SHUFFLE(3, 3, 3, 3));
+                    aLo = _mm_shufflehi_epi16(aLo, _MM_SHUFFLE(3, 3, 3, 3));
+                    __m128i aHi = _mm_shufflelo_epi16(hi, _MM_SHUFFLE(3, 3, 3, 3));
+                    aHi = _mm_shufflehi_epi16(aHi, _MM_SHUFFLE(3, 3, 3, 3));
+
+                    __m128i pLo = _mm_mullo_epi16(lo, aLo);
+                    __m128i pHi = _mm_mullo_epi16(hi, aHi);
+
+                    // Exact floor(x / 255) for all uint16 x in [0, 255*255]: ((x + 1 + (x >> 8)) >> 8)
+                    // has max intermediate value 65025 + 1 + 254 = 65280 <= 65535 (no uint16 overflow).
+                    __m128i qLo = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(pLo, ones), _mm_srli_epi16(pLo, 8)), 8);
+                    __m128i qHi = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(pHi, ones), _mm_srli_epi16(pHi, 8)), 8);
+
+                    __m128i packed = _mm_packus_epi16(qLo, qHi);
+                    __m128i result = _mm_or_si128(_mm_and_si128(packed, rgbMask), _mm_and_si128(v, alphaMask));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(ptr), result);
+                }
+#endif
+                for (; s < width; ++s, ptr += 4)
+                {
+                    const unsigned a = ptr[3];
+                    ptr[0] = static_cast<unsigned char>((ptr[0] * a) / 255u);
+                    ptr[1] = static_cast<unsigned char>((ptr[1] * a) / 255u);
+                    ptr[2] = static_cast<unsigned char>((ptr[2] * a) / 255u);
+                }
+            }
+        }
+        return true;
+    }
 
     PixelReader read(image);
     PixelWriter write(image);
@@ -1926,37 +2829,53 @@ namespace
     template<> struct GLTypeTraits<GLbyte>
     {
         static double scale(bool norm) { return norm? 1.0/128.0 : 1.0; } // XXX
+        static double invScale(bool norm) { return norm? 128.0 : 1.0; }
     };
 
     template<> struct GLTypeTraits<GLubyte>
     {
         static double scale(bool norm) { return norm? 1.0/255.0 : 1.0; }
+        static double invScale(bool norm) { return norm? 255.0 : 1.0; }
     };
 
     template<> struct GLTypeTraits<GLshort>
     {
         static double scale(bool norm) { return norm? 1.0/32768.0 : 1.0; } // XXX
+        static double invScale(bool norm) { return norm? 32768.0 : 1.0; }
     };
 
     template<> struct GLTypeTraits<GLushort>
     {
         static double scale(bool norm) { return norm? 1.0/65535.0 : 1.0; }
+        static double invScale(bool norm) { return norm? 65535.0 : 1.0; }
     };
 
     template<> struct GLTypeTraits<GLint>
     {
         static double scale(bool norm) { return norm? 1.0/2147483648.0 : 1.0; } // XXX
+        static double invScale(bool norm) { return norm? 2147483648.0 : 1.0; }
     };
 
     template<> struct GLTypeTraits<GLuint>
     {
         static double scale(bool norm) { return norm? 1.0/4294967295.0 : 1.0; }
+        static double invScale(bool norm) { return norm? 4294967295.0 : 1.0; }
     };
 
     template<> struct GLTypeTraits<GLfloat>
     {
         static double scale(bool norm) { return 1.0; }
+        static double invScale(bool norm) { return 1.0; }
     };
+
+    //! Inline pixel address helper for internal ColorWriter specializations
+    //! (avoids cross-TU calls to exported PixelWriter::data).
+    static inline unsigned char* writerData(const ImageUtils::PixelWriter* iw, int s, int t, int r, int m)
+    {
+        return m == 0 ?
+            iw->_image->data() + s * iw->_colBytes + t * iw->_rowBytes + r * iw->_imageBytes :
+            iw->_image->getMipmapData(m) + s * iw->_colBytes + t * (iw->_rowBytes >> m) + r * (iw->_imageBytes >> m);
+    }
 
     // The Reader function that performs the read.
     template<int Format, typename T> struct ColorReader;
@@ -1978,8 +2897,8 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m)
         {
-            T* ptr = (T*)iw->data(s, t, r, m);
-            (*ptr) = (T)(c.r() / GLTypeTraits<T>::scale(iw->_normalized));
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            (*ptr) = (T)(c.r() * GLTypeTraits<T>::invScale(iw->_normalized));
         }
     };
 
@@ -1999,8 +2918,8 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m)
         {
-            T* ptr = (T*)iw->data(s, t, r, m);
-            (*ptr) = (T)(c.r() / GLTypeTraits<T>::scale(iw->_normalized));
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            (*ptr) = (T)(c.r() * GLTypeTraits<T>::invScale(iw->_normalized));
         }
     };
 
@@ -2020,8 +2939,8 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m)
         {
-            T* ptr = (T*)iw->data(s, t, r, m);
-            (*ptr) = (T)(c.r() / GLTypeTraits<T>::scale(iw->_normalized));
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            (*ptr) = (T)(c.r() * GLTypeTraits<T>::invScale(iw->_normalized));
         }
     };
 
@@ -2041,8 +2960,8 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m)
         {
-            T* ptr = (T*)iw->data(s, t, r, m);
-            (*ptr) = (T)(c.a() / GLTypeTraits<T>::scale(iw->_normalized));
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            (*ptr) = (T)(c.a() * GLTypeTraits<T>::invScale(iw->_normalized));
         }
     };
 
@@ -2064,10 +2983,10 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m )
         {
-            double scale = GLTypeTraits<T>::scale(iw->_normalized);
-            T* ptr = (T*)iw->data(s, t, r, m);
-            *ptr++ = (T)( c.r() / scale );
-            *ptr   = (T)( c.a() / scale );
+            double invScale = GLTypeTraits<T>::invScale(iw->_normalized);
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            *ptr++ = (T)( c.r() * invScale );
+            *ptr   = (T)( c.a() * invScale );
         }
     };
 
@@ -2089,10 +3008,10 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m )
         {
-            double scale = GLTypeTraits<T>::scale(iw->_normalized);
-            T* ptr = (T*)iw->data(s, t, r, m);
-            *ptr++ = (T)( c.r() / scale );
-            *ptr++ = (T)( c.g() / scale );
+            double invScale = GLTypeTraits<T>::invScale(iw->_normalized);
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            *ptr++ = (T)( c.r() * invScale );
+            *ptr++ = (T)( c.g() * invScale );
         }
     };
 
@@ -2115,11 +3034,11 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m )
         {
-            double scale = GLTypeTraits<T>::scale(iw->_normalized);
-            T* ptr = (T*)iw->data(s, t, r, m);
-            *ptr++ = (T)( c.r() / scale );
-            *ptr++ = (T)( c.g() / scale );
-            *ptr++ = (T)( c.b() / scale );
+            double invScale = GLTypeTraits<T>::invScale(iw->_normalized);
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            *ptr++ = (T)( c.r() * invScale );
+            *ptr++ = (T)( c.g() * invScale );
+            *ptr++ = (T)( c.b() * invScale );
         }
     };
 
@@ -2143,12 +3062,12 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m)
         {
-            double scale = GLTypeTraits<T>::scale(iw->_normalized);
-            T* ptr = (T*)iw->data(s, t, r, m);
-            *ptr++ = (T)( c.r() / scale );
-            *ptr++ = (T)( c.g() / scale );
-            *ptr++ = (T)( c.b() / scale );
-            *ptr++ = (T)( c.a() / scale );
+            double invScale = GLTypeTraits<T>::invScale(iw->_normalized);
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            *ptr++ = (T)( c.r() * invScale );
+            *ptr++ = (T)( c.g() * invScale );
+            *ptr++ = (T)( c.b() * invScale );
+            *ptr++ = (T)( c.a() * invScale );
         }
     };
 
@@ -2171,11 +3090,11 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m )
         {
-            double scale = GLTypeTraits<T>::scale(iw->_normalized);
-            T* ptr = (T*)iw->data(s, t, r, m);
-            *ptr++ = (T)( c.b() / scale );
-            *ptr++ = (T)( c.g() / scale );
-            *ptr++ = (T)( c.r() / scale );
+            double invScale = GLTypeTraits<T>::invScale(iw->_normalized);
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            *ptr++ = (T)( c.b() * invScale );
+            *ptr++ = (T)( c.g() * invScale );
+            *ptr++ = (T)( c.r() * invScale );
         }
     };
 
@@ -2199,12 +3118,12 @@ namespace
     {
         static void write(const ImageUtils::PixelWriter* iw, const osg::Vec4f c, int s, int t, int r, int m )
         {
-            double scale = GLTypeTraits<T>::scale(iw->_normalized);
-            T* ptr = (T*)iw->data(s, t, r, m);
-            *ptr++ = (T)( c.b() / scale );
-            *ptr++ = (T)( c.g() / scale );
-            *ptr++ = (T)( c.r() / scale );
-            *ptr++ = (T)( c.a() / scale );
+            double invScale = GLTypeTraits<T>::invScale(iw->_normalized);
+            T* ptr = (T*)writerData(iw, s, t, r, m);
+            *ptr++ = (T)( c.b() * invScale );
+            *ptr++ = (T)( c.g() * invScale );
+            *ptr++ = (T)( c.r() * invScale );
+            *ptr++ = (T)( c.a() * invScale );
         }
     };
 
@@ -2706,6 +3625,98 @@ namespace {
         return (ai - bi) >> 1;
 #endif
     }
+    //! Fast direct-pointer bilinear sampler for the most common mip-0 image formats, avoiding 4 indirect _read calls.
+    static inline bool bilinearSampleFast(
+        const ImageUtils::PixelReader* pr,
+        int s0, int s1, int t0, int t1, int r,
+        float smix, float tmix,
+        osg::Vec4f& out)
+    {
+        const GLenum fmt = pr->_image->getPixelFormat();
+        const GLenum dt = pr->_image->getDataType();
+        const unsigned char* layer = pr->_image->data() + r * pr->_imageBytes;
+        const unsigned char* row0 = layer + t0 * pr->_rowBytes;
+        const unsigned char* row1 = layer + t1 * pr->_rowBytes;
+        const float ism = 1.0f - smix;
+        const float itm = 1.0f - tmix;
+
+        if (dt == GL_UNSIGNED_SHORT && (fmt == GL_RED || fmt == GL_LUMINANCE))
+        {
+            const GLushort* r0 = reinterpret_cast<const GLushort*>(row0);
+            const GLushort* r1 = reinterpret_cast<const GLushort*>(row1);
+            const float scale = pr->_normalized ? (1.0f / 65535.0f) : 1.0f;
+            const float top = (r0[s0] * ism + r0[s1] * smix);
+            const float bot = (r1[s0] * ism + r1[s1] * smix);
+            const float v = (top * itm + bot * tmix) * scale;
+            out.set(v, v, v, 1.0f);
+            return true;
+        }
+        if (dt == GL_FLOAT && (fmt == GL_RED || fmt == GL_LUMINANCE))
+        {
+            const float* r0 = reinterpret_cast<const float*>(row0);
+            const float* r1 = reinterpret_cast<const float*>(row1);
+            const float top = r0[s0] * ism + r0[s1] * smix;
+            const float bot = r1[s0] * ism + r1[s1] * smix;
+            const float v = top * itm + bot * tmix;
+            out.set(v, v, v, 1.0f);
+            return true;
+        }
+        if (dt == GL_UNSIGNED_BYTE && fmt == GL_RGBA)
+        {
+            const unsigned char* p00 = row0 + s0 * 4;
+            const unsigned char* p10 = row0 + s1 * 4;
+            const unsigned char* p01 = row1 + s0 * 4;
+            const unsigned char* p11 = row1 + s1 * 4;
+            const float scale = pr->_normalized ? (1.0f / 255.0f) : 1.0f;
+            const float w00 = ism * itm * scale;
+            const float w10 = smix * itm * scale;
+            const float w01 = ism * tmix * scale;
+            const float w11 = smix * tmix * scale;
+            out.set(
+                p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11);
+            return true;
+        }
+        if (dt == GL_UNSIGNED_BYTE && fmt == GL_RGB)
+        {
+            const unsigned char* p00 = row0 + s0 * 3;
+            const unsigned char* p10 = row0 + s1 * 3;
+            const unsigned char* p01 = row1 + s0 * 3;
+            const unsigned char* p11 = row1 + s1 * 3;
+            const float scale = pr->_normalized ? (1.0f / 255.0f) : 1.0f;
+            const float w00 = ism * itm * scale;
+            const float w10 = smix * itm * scale;
+            const float w01 = ism * tmix * scale;
+            const float w11 = smix * tmix * scale;
+            out.set(
+                p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+                1.0f);
+            return true;
+        }
+        if (dt == GL_UNSIGNED_BYTE && fmt == GL_RG)
+        {
+            const unsigned char* p00 = row0 + s0 * 2;
+            const unsigned char* p10 = row0 + s1 * 2;
+            const unsigned char* p01 = row1 + s0 * 2;
+            const unsigned char* p11 = row1 + s1 * 2;
+            const float scale = pr->_normalized ? (1.0f / 255.0f) : 1.0f;
+            const float w00 = ism * itm * scale;
+            const float w10 = smix * itm * scale;
+            const float w01 = ism * tmix * scale;
+            const float w11 = smix * tmix * scale;
+            out.set(
+                p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+                p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+                0.0f,
+                1.0f);
+            return true;
+        }
+        return false;
+    }
 }
 
 osg::Vec4f
@@ -2808,11 +3819,14 @@ ImageUtils::PixelReader::operator()(float u, float v, int r, int m) const
 
         float s0 = osg::maximum(floorf(s), 0.0f);
         float s1 = osg::minimum(s0 + 1.0f, sizeS);
-        float smix = s0 < s1 ? (s - s0) / (s1 - s0) : 0.0f;
+        float smix = s0 < s1 ? (s - s0) : 0.0f;
 
         float t0 = osg::maximum(floorf(t), 0.0f);
         float t1 = osg::minimum(t0 + 1.0f, sizeT);
-        float tmix = t0 < t1 ? (t - t0) / (t1 - t0) : 0.0f;
+        float tmix = t0 < t1 ? (t - t0) : 0.0f;
+
+        if (m == 0 && bilinearSampleFast(this, (int)s0, (int)s1, (int)t0, (int)t1, r, smix, tmix, out))
+            return out;
 
         auto UL = _read(this, (int)s0, (int)t0, r, m); // upper left
         auto UR = _read(this, (int)s1, (int)t0, r, m); // upper right
@@ -2928,11 +3942,14 @@ ImageUtils::PixelReader::operator()(double u, double v, int r, int m) const
 
         double s0 = osg::maximum(floor(s), 0.0);
         double s1 = osg::minimum(s0 + 1.0, sizeS);
-        double smix = s0 < s1 ? (s - s0) / (s1 - s0) : 0.0;
+        double smix = s0 < s1 ? (s - s0) : 0.0;
 
         double t0 = osg::maximum(floor(t), 0.0);
         double t1 = osg::minimum(t0 + 1.0, sizeT);
-        double tmix = t0 < t1 ? (t - t0) / (t1 - t0) : 0.0;
+        double tmix = t0 < t1 ? (t - t0) : 0.0;
+
+        if (m == 0 && bilinearSampleFast(this, (int)s0, (int)s1, (int)t0, (int)t1, r, (float)smix, (float)tmix, out))
+            return out;
 
         auto UL = _read(this, (int)s0, (int)t0, r, m); // upper left
         auto UR = _read(this, (int)s1, (int)t0, r, m); // upper right
@@ -3052,26 +4069,77 @@ ImageUtils::PixelWriter::supports( GLenum pixelFormat, GLenum dataType )
     return getWriter(pixelFormat, dataType) != 0L;
 }
 
+namespace
+{
+    //! Fill a single row of pixels by repeating the encoded pixel already stored at row[0..colBytes-1].
+    static inline void fillRowFromFirstPixel(unsigned char* row, int numPixels, unsigned colBytes)
+    {
+        if (numPixels <= 1 || colBytes == 0)
+            return;
+        const std::size_t rowPayload = static_cast<std::size_t>(numPixels) * colBytes;
+        if (colBytes == 1)
+        {
+            std::memset(row + 1, row[0], rowPayload - 1);
+            return;
+        }
+        if (colBytes == 4)
+        {
+            int val;
+            std::memcpy(&val, row, 4);
+            for (int i = 1; i < numPixels; ++i)
+                std::memcpy(row + i * 4, &val, 4);
+            return;
+        }
+        // Generic memcpy doubling: O(log N) memcpy calls.
+        std::size_t filled = colBytes;
+        while (filled < rowPayload)
+        {
+            const std::size_t chunk = std::min(filled, rowPayload - filled);
+            std::memcpy(row + filled, row, chunk);
+            filled += chunk;
+        }
+    }
+}
+
 void
 ImageUtils::PixelWriter::assign(const osg::Vec4& c)
 {
-    if (_image->valid())
+    if (_image && _image->valid() && _image->s() > 0 && _image->t() > 0 && _image->r() > 0)
     {
-        for(int r=0; r<_image->r(); ++r)
-            for(int t=0; t<_image->t(); ++t)
-                for(int s=0; s<_image->s(); ++s)
-                    (*this)(c, s, t, r);
+        // Encode the color once into pixel (0, 0, 0), fill row 0, then copy row 0 to all remaining rows/layers.
+        (*this)(c, 0, 0, 0);
+        unsigned char* firstRow = _image->data();
+        const int s = _image->s();
+        const int tCount = _image->t();
+        const int rCount = _image->r();
+        const std::size_t rowPayload = static_cast<std::size_t>(s) * _colBytes;
+
+        fillRowFromFirstPixel(firstRow, s, _colBytes);
+
+        for (int r = 0; r < rCount; ++r)
+        {
+            unsigned char* layerPtr = _image->data() + r * _imageBytes;
+            for (int t = (r == 0 ? 1 : 0); t < tCount; ++t)
+                std::memcpy(layerPtr + t * _rowBytes, firstRow, rowPayload);
+        }
     }
 }
 
 void
 ImageUtils::PixelWriter::assign(const osg::Vec4& c, int layer)
 {
-    if (_image->valid())
+    if (_image && _image->valid() && _image->s() > 0 && _image->t() > 0)
     {
-        for(int t=0; t<_image->t(); ++t)
-            for(int s=0; s<_image->s(); ++s)
-                (*this)(c, s, t, layer);
+        (*this)(c, 0, 0, layer);
+        unsigned char* layerPtr = _image->data() + layer * _imageBytes;
+        const int s = _image->s();
+        const int tCount = _image->t();
+        const std::size_t rowPayload = static_cast<std::size_t>(s) * _colBytes;
+
+        fillRowFromFirstPixel(layerPtr, s, _colBytes);
+
+        for (int t = 1; t < tCount; ++t)
+            std::memcpy(layerPtr + t * _rowBytes, layerPtr, rowPayload);
     }
 }
 

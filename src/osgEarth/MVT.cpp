@@ -342,8 +342,8 @@ namespace osgEarth { namespace MVT
                     // Read attributes
                     for (int k = 0; k < feature.tags().size(); k+=2)
                     {
-                        std::string key = layer.keys().Get(feature.tags().Get(k));
-                        mapnik::vector::tile_value value = layer.values().Get(feature.tags().Get(k+1));
+                        const std::string& key = layer.keys().Get(feature.tags().Get(k));
+                        const mapnik::vector::tile_value& value = layer.values().Get(feature.tags().Get(k+1));
 
                         if (value.has_bool_value())
                         {
@@ -377,7 +377,7 @@ namespace osgEarth { namespace MVT
                         // Special path for getting heights from our test dataset.
                         if (key == "other_tags")
                         {
-                            std::string other_tags = value.string_value();
+                            const std::string& other_tags = value.string_value();
 
                             auto tized = StringTokenizer()
                                 .delim("=")

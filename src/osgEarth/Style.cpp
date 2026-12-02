@@ -22,7 +22,6 @@ _name( name )
 
 Style::Style(const Style& rhs, const osg::CopyOp& op) :
 _name    ( rhs._name ),
-_symbols ( rhs._symbols ),
 _origType( rhs._origType ),
 _origData( rhs._origData ),
 _uri     ( rhs._uri )
@@ -33,7 +32,6 @@ _uri     ( rhs._uri )
     }
     else
     {
-        _symbols.clear();
         copySymbols(rhs);
     }
 }
@@ -41,12 +39,15 @@ _uri     ( rhs._uri )
 Style&
 Style::operator = ( const Style& rhs )
 {
-    _name = rhs._name;
-    _origType = rhs._origType;
-    _origData = rhs._origData;
-    _uri = rhs._uri;
-    _symbols.clear();
-    copySymbols(rhs);
+    if (this != &rhs)
+    {
+        _name = rhs._name;
+        _origType = rhs._origType;
+        _origData = rhs._origData;
+        _uri = rhs._uri;
+        _symbols.clear();
+        copySymbols(rhs);
+    }
     return *this;
 }
 
@@ -107,6 +108,22 @@ Style::combineWith( const Style& rhs ) const
 
 void Style::copySymbols(const Style& style)
 {
+    if (style._symbols.empty())
+        return;
+
+    // When copying into an empty symbol list, source symbols are already unique by kind,
+    // so direct append avoids O(N^2) isSameKindAs scans in addSymbol().
+    if (_symbols.empty())
+    {
+        _symbols.reserve(style._symbols.size());
+        for (const auto& sym : style._symbols)
+        {
+            if (sym.valid())
+                _symbols.emplace_back(static_cast<Symbol*>(sym->clone(osg::CopyOp::SHALLOW_COPY)));
+        }
+        return;
+    }
+
     for (SymbolList::const_iterator itr = style._symbols.begin(); itr != style._symbols.end(); ++itr)
     {
         addSymbol(static_cast<Symbol*>(itr->get()->clone(osg::CopyOp::SHALLOW_COPY)));

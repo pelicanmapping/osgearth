@@ -9,6 +9,7 @@
 
 #include <osgEarth/StringUtils>
 #include <osgEarth/JsonUtils>
+#include <utility>
 
 using namespace osgEarth;
 using namespace osgEarth::Util;
@@ -152,92 +153,180 @@ Feature::getOrCreateStyle()
     return *_style.get();
 }
 
+namespace
+{
+    //! Finds a lowercase-keyed attribute using case-insensitive comparison without allocating a lowercase copy.
+    inline AttributeTable::const_iterator findAttrCI(const AttributeTable& attrs, const std::string& name)
+    {
+        for (auto it = attrs.begin(); it != attrs.end(); ++it)
+        {
+            if (ci_equals(it->first, name))
+                return it;
+        }
+        return attrs.end();
+    }
+
+    //! Mutable overload for updating or removing an existing attribute without allocating a lowercase key string.
+    inline AttributeTable::iterator findAttrCI(AttributeTable& attrs, const std::string& name)
+    {
+        for (auto it = attrs.begin(); it != attrs.end(); ++it)
+        {
+            if (ci_equals(it->first, name))
+                return it;
+        }
+        return attrs.end();
+    }
+
+    //! Returns an existing attribute slot or appends a new lowercase-keyed entry in a single scan,
+    //! avoiding toLower() allocations on hits and on already-lowercase ASCII keys.
+    inline AttributeValue& findOrCreateAttr(AttributeTable& attrs, const std::string& name)
+    {
+        auto it = findAttrCI(attrs, name);
+        if (it != attrs.end())
+            return it->second;
+
+        bool needsLower = false;
+        for (unsigned char c : name)
+        {
+            if ((c >= 'A' && c <= 'Z') || c >= 0x80)
+            {
+                needsLower = true;
+                break;
+            }
+        }
+
+        auto& entry = attrs._container.emplace_back();
+        entry.first = needsLower ? toLower(name) : name;
+        return entry.second;
+    }
+
+    //! Expands a world-space bounding box by points already expressed in `srs`.
+    template<typename Iter>
+    inline void expandWorldBox(
+        const SpatialReference* srs,
+        Iter begin,
+        Iter end,
+        osg::BoundingBoxd& box)
+    {
+        if (!srs->valid())
+            return;
+
+        if (srs->isGeographic() && !srs->isCube() && !srs->isUserDefined() && srs->getVerticalDatum() == nullptr)
+        {
+            const Ellipsoid& ellipsoid = srs->getEllipsoid();
+            for (auto it = begin; it != end; ++it)
+                box.expandBy(ellipsoid.geodeticToGeocentric(*it));
+        }
+        else if (!srs->isGeographic() && !srs->isCube() && srs->getVerticalDatum() == nullptr)
+        {
+            for (auto it = begin; it != end; ++it)
+                box.expandBy(*it);
+        }
+        else
+        {
+            osg::Vec3d world;
+            for (auto it = begin; it != end; ++it)
+            {
+                if (srs->transformToWorld(*it, world))
+                    box.expandBy(world);
+            }
+        }
+    }
+}
+
 void
 Feature::set(const std::string& name, const std::string& value)
 {
-    _attrs[toLower(name)].emplace<std::string>(value);
+    findOrCreateAttr(_attrs, name).emplace<std::string>(value);
 }
 
 void
 Feature::set(const std::string& name, const char* value)
 {
-    _attrs[toLower(name)].emplace<std::string>(std::string(value));
+    findOrCreateAttr(_attrs, name).emplace<std::string>(value);
 }
 
 void
 Feature::set(const std::string& name, double value)
 {
-    _attrs[toLower(name)].emplace<double>(value);
+    findOrCreateAttr(_attrs, name).emplace<double>(value);
 }
 
 void
 Feature::set(const std::string& name, std::int64_t value)
 {
-    _attrs[toLower(name)].emplace<std::int64_t>(value);
+    findOrCreateAttr(_attrs, name).emplace<std::int64_t>(value);
 }
 
 void
 Feature::set(const std::string& name, bool value)
 {
-    _attrs[toLower(name)].emplace<bool>(value);
+    findOrCreateAttr(_attrs, name).emplace<bool>(value);
 }
 
 void
 Feature::set(const std::string& name, const AttributeValue& value)
 {
-    _attrs[toLower(name)] = value;
+    findOrCreateAttr(_attrs, name) = value;
 }
 
 void
 Feature::setNull(const std::string& name)
 {
-    _attrs[toLower(name)].emplace<std::monostate>();
+    findOrCreateAttr(_attrs, name).emplace<std::monostate>();
 }
 
 void
 Feature::removeAttribute(const std::string& name)
 {
-    _attrs.erase(toLower(name));
+    auto it = findAttrCI(_attrs, name);
+    if (it != _attrs.end())
+    {
+        auto last = _attrs._container.end() - 1;
+        if (it != last)
+            *it = std::move(*last);
+        _attrs._container.pop_back();
+    }
 }
 
 bool
 Feature::hasAttr( const std::string& name ) const
 {
-    return _attrs.find(toLower(name)) != _attrs.end();
+    return findAttrCI(_attrs, name) != _attrs.end();
 }
 
 std::string
 Feature::getString( const std::string& name ) const
 {
-    auto i = _attrs.find(toLower(name));
+    auto i = findAttrCI(_attrs, name);
     return i != _attrs.end() ? i->second.getAsString({}) : EMPTY_STRING;
 }
 
 double
 Feature::getDouble( const std::string& name, double defaultValue ) const
 {
-    auto i = _attrs.find(toLower(name));
+    auto i = findAttrCI(_attrs, name);
     return i != _attrs.end()? i->second.getAsDouble(defaultValue) : defaultValue;
 }
 
 std::int64_t
 Feature::getInt( const std::string& name, std::int64_t defaultValue ) const
 {
-    auto i = _attrs.find(toLower(name));
+    auto i = findAttrCI(_attrs, name);
     return i != _attrs.end()? i->second.getAsInt(defaultValue) : defaultValue;
 }
 
 bool
 Feature::getBool( const std::string& name, bool defaultValue ) const
 {
-    auto i = _attrs.find(toLower(name));
+    auto i = findAttrCI(_attrs, name);
     return i != _attrs.end()? i->second.getAsBool(defaultValue) : defaultValue;
 }
 
 bool
 Feature::isSet(const std::string& name) const
 {
-    auto i = _attrs.find(toLower(name));
+    auto i = findAttrCI(_attrs, name);
     return i != _attrs.end() ? i->second.getType() != ATTRTYPE_UNSPECIFIED : false;
 }
 
@@ -245,28 +334,73 @@ bool
 Feature::getWorldBound(const SpatialReference* srs,
                        osg::BoundingSphered&   out_bound) const
 {
-    if ( srs && getSRS() && getGeometry() )
+    const SpatialReference* srcSRS = getSRS();
+    const Geometry* geom = getGeometry();
+    if ( srs && srcSRS && geom )
     {
         osg::BoundingBoxd box;
-        //out_bound.init();
 
-        ConstGeometryIterator i( getGeometry(), false);
-        while( i.hasMore() )
+        if (srcSRS->valid() && srs->valid())
         {
-            const Geometry* g = i.next();
-            for( Geometry::const_iterator p = g->begin(); p != g->end(); ++p )
+            if (srcSRS->isEquivalentTo(srs))
             {
-                GeoPoint point( getSRS(), *p, ALTMODE_ABSOLUTE );
-                GeoPoint srs_point;
-                if ( point.transform( srs, srs_point ) )
+                // Same SRS: expand directly without copying vertices into a staging buffer.
+                ConstGeometryIterator iter(geom, false);
+                while (iter.hasMore())
                 {
-                    osg::Vec3d world;
-                    srs_point.toWorld(world);
-                    box.expandBy(world);
-                    //out_bound.expandBy( world );
+                    const Geometry* g = iter.next();
+                    expandWorldBox(srs, g->begin(), g->end(), box);
+                }
+            }
+            else
+            {
+                // Batch-transform all vertices in one SRS call instead of per-vertex GeoPoint transforms.
+                std::size_t totalVerts = 0;
+                {
+                    ConstGeometryIterator countIter(geom, false);
+                    while (countIter.hasMore())
+                        totalVerts += countIter.next()->size();
+                }
+
+                if (totalVerts > 0u)
+                {
+                    std::vector<osg::Vec3d> points;
+                    points.reserve(totalVerts);
+                    ConstGeometryIterator iter(geom, false);
+                    while (iter.hasMore())
+                    {
+                        const Geometry* g = iter.next();
+                        points.insert(points.end(), g->begin(), g->end());
+                    }
+
+                    if (srcSRS->transform(points, srs))
+                    {
+                        expandWorldBox(srs, points.begin(), points.end(), box);
+                    }
+                    else
+                    {
+                        // Batch transform may mutate `points` before failing, so re-iterate original geometry.
+                        ConstGeometryIterator fallbackIter(geom, false);
+                        while (fallbackIter.hasMore())
+                        {
+                            const Geometry* g = fallbackIter.next();
+                            for (const auto& p : *g)
+                            {
+                                GeoPoint point(srcSRS, p, ALTMODE_ABSOLUTE);
+                                GeoPoint srs_point;
+                                if (point.transform(srs, srs_point))
+                                {
+                                    osg::Vec3d world;
+                                    if (srs_point.toWorld(world))
+                                        box.expandBy(world);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+
         out_bound = osg::BoundingSphered(box);
 
         if ( out_bound.valid() && out_bound.radius() == 0.0 )

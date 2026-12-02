@@ -13,6 +13,8 @@
 #include <osgDB/FileNameUtils>
 #include <osgDB/FileUtils>
 #include <osgDB/fstream>
+#include <algorithm>
+#include <cmath>
 
 using namespace osgEarth;
 
@@ -406,5 +408,219 @@ TEST_CASE("Feature handles attributes correctly.")
         feature->setNull("bool");
         REQUIRE(feature->isSet("bool") == false);
         REQUIRE(feature->getBool("bool") == false);
+    }
+}
+
+namespace
+{
+    //! Computes the reference world bounding sphere using per-vertex GeoPoint transforms for regression checks.
+    bool referenceFeatureWorldBound(
+        const Feature& feature,
+        const SpatialReference* srs,
+        osg::BoundingSphered& out_bound)
+    {
+        if (!srs || !feature.getSRS() || !feature.getGeometry())
+            return false;
+
+        osg::BoundingBoxd box;
+        ConstGeometryIterator iter(feature.getGeometry(), false);
+        while (iter.hasMore())
+        {
+            const Geometry* g = iter.next();
+            for (const auto& p : *g)
+            {
+                GeoPoint point(feature.getSRS(), p, ALTMODE_ABSOLUTE);
+                GeoPoint srsPoint;
+                if (point.transform(srs, srsPoint))
+                {
+                    osg::Vec3d world;
+                    if (srsPoint.toWorld(world))
+                        box.expandBy(world);
+                }
+            }
+        }
+
+        out_bound = osg::BoundingSphered(box);
+        if (out_bound.valid() && out_bound.radius() == 0.0)
+        {
+            out_bound.radius() = 1.0;
+        }
+        return true;
+    }
+
+    //! Verifies two bounding spheres match within a small tolerance relative to their scale.
+    void requireBoundsMatch(const osg::BoundingSphered& actual, const osg::BoundingSphered& expected)
+    {
+        REQUIRE(actual.valid() == expected.valid());
+        if (expected.valid())
+        {
+            const double scale = std::max(1.0, expected.center().length() + expected.radius());
+            const double eps = scale * 1e-9;
+            CHECK(std::abs(actual.center().x() - expected.center().x()) <= eps);
+            CHECK(std::abs(actual.center().y() - expected.center().y()) <= eps);
+            CHECK(std::abs(actual.center().z() - expected.center().z()) <= eps);
+            CHECK(std::abs(actual.radius() - expected.radius()) <= eps);
+        }
+    }
+}
+
+//! Verifies case-insensitive attribute lookup, lowercase key storage, in-place updates, and removal.
+TEST_CASE("Feature attribute lookups and removals are case-insensitive", "[feature]")
+{
+    osg::ref_ptr<Feature> feature = new Feature(new Point(), SpatialReference::get("wgs84"));
+
+    feature->set("Name", "Tower");
+    feature->set("Building_Height", 42.5);
+    feature->set("Floors", static_cast<std::int64_t>(12));
+    feature->set("Is_Public", true);
+    feature->set("tag", std::string("landmark"));
+
+    REQUIRE(feature->getAttrs().size() == 5);
+    CHECK(feature->getAttrs().find("name") != feature->getAttrs().end());
+    CHECK(feature->getAttrs().find("building_height") != feature->getAttrs().end());
+    CHECK(feature->getAttrs().find("floors") != feature->getAttrs().end());
+    CHECK(feature->getAttrs().find("is_public") != feature->getAttrs().end());
+    CHECK(feature->getAttrs().find("tag") != feature->getAttrs().end());
+
+    CHECK(feature->hasAttr("NAME"));
+    CHECK(feature->hasAttr("building_HEIGHT"));
+    CHECK_FALSE(feature->hasAttr("nonexistent"));
+    CHECK(feature->getString("NAME") == "Tower");
+    CHECK(feature->getDouble("BUILDING_HEIGHT") == Approx(42.5));
+    CHECK(feature->getInt("FLOORS") == 12);
+    CHECK(feature->getBool("IS_PUBLIC") == true);
+
+    // Updating with different casing must reuse the existing slot rather than appending duplicates.
+    feature->set("NAME", "Spire");
+    feature->set("BUILDING_HEIGHT", 55.0);
+    REQUIRE(feature->getAttrs().size() == 5);
+    CHECK(feature->getString("name") == "Spire");
+    CHECK(feature->getDouble("building_height") == Approx(55.0));
+
+    // Setting null with mixed casing clears the value while keeping the key present.
+    feature->setNull("TAG");
+    CHECK(feature->hasAttr("tag"));
+    CHECK_FALSE(feature->isSet("TAG"));
+    REQUIRE(feature->getAttrs().size() == 5);
+
+    // Removing missing, middle, first, and last attributes leaves remaining entries intact.
+    feature->removeAttribute("MISSING_KEY");
+    REQUIRE(feature->getAttrs().size() == 5);
+
+    feature->removeAttribute("FLOORS");
+    CHECK_FALSE(feature->hasAttr("floors"));
+    REQUIRE(feature->getAttrs().size() == 4);
+
+    feature->removeAttribute("NAME");
+    CHECK_FALSE(feature->hasAttr("name"));
+    REQUIRE(feature->getAttrs().size() == 3);
+
+    feature->removeAttribute("TAG");
+    CHECK_FALSE(feature->hasAttr("tag"));
+    REQUIRE(feature->getAttrs().size() == 2);
+    CHECK(feature->getDouble("building_height") == Approx(55.0));
+    CHECK(feature->getBool("is_public") == true);
+}
+
+//! Verifies batched Feature::getWorldBound matches per-vertex transforms across SRS combinations and edge cases.
+TEST_CASE("Feature::getWorldBound matches per-vertex reference transforms", "[feature]")
+{
+    const auto* wgs84 = SpatialReference::get("wgs84");
+    const auto* merc = SpatialReference::get("spherical-mercator");
+    const auto* geocentric = wgs84->getGeocentricSRS();
+    REQUIRE(wgs84 != nullptr);
+    REQUIRE(merc != nullptr);
+    REQUIRE(geocentric != nullptr);
+
+    // MultiGeometry polygon with two parts in WGS84.
+    osg::ref_ptr<MultiGeometry> multi = new MultiGeometry();
+    {
+        osg::ref_ptr<osgEarth::Polygon> p1 = new osgEarth::Polygon();
+        p1->push_back(osg::Vec3d(-74.02, 40.70, 10.0));
+        p1->push_back(osg::Vec3d(-73.95, 40.70, 25.0));
+        p1->push_back(osg::Vec3d(-73.95, 40.76, 40.0));
+        p1->push_back(osg::Vec3d(-74.02, 40.76, 15.0));
+        multi->add(p1.get());
+
+        osg::ref_ptr<osgEarth::Polygon> p2 = new osgEarth::Polygon();
+        p2->push_back(osg::Vec3d(-73.90, 40.78, 5.0));
+        p2->push_back(osg::Vec3d(-73.85, 40.78, 50.0));
+        p2->push_back(osg::Vec3d(-73.85, 40.82, 30.0));
+        multi->add(p2.get());
+    }
+
+    SECTION("Same SRS geographic")
+    {
+        osg::ref_ptr<Feature> feature = new Feature(multi.get(), wgs84);
+        osg::BoundingSphered actual, expected;
+        REQUIRE(feature->getWorldBound(wgs84, actual));
+        REQUIRE(referenceFeatureWorldBound(*feature, wgs84, expected));
+        requireBoundsMatch(actual, expected);
+    }
+
+    SECTION("Cross SRS geographic to spherical mercator and geocentric")
+    {
+        osg::ref_ptr<Feature> feature = new Feature(multi.get(), wgs84);
+        osg::BoundingSphered actual, expected;
+
+        REQUIRE(feature->getWorldBound(merc, actual));
+        REQUIRE(referenceFeatureWorldBound(*feature, merc, expected));
+        requireBoundsMatch(actual, expected);
+
+        REQUIRE(feature->getWorldBound(geocentric, actual));
+        REQUIRE(referenceFeatureWorldBound(*feature, geocentric, expected));
+        requireBoundsMatch(actual, expected);
+    }
+
+    SECTION("Projected source to projected and geographic targets")
+    {
+        osg::ref_ptr<LineString> mercLine = new LineString();
+        mercLine->push_back(osg::Vec3d(-8240000.0, 4968000.0, 12.0));
+        mercLine->push_back(osg::Vec3d(-8230000.0, 4975000.0, 80.0));
+        mercLine->push_back(osg::Vec3d(-8225000.0, 4980000.0, 35.0));
+
+        osg::ref_ptr<Feature> feature = new Feature(mercLine.get(), merc);
+        osg::BoundingSphered actual, expected;
+
+        REQUIRE(feature->getWorldBound(merc, actual));
+        REQUIRE(referenceFeatureWorldBound(*feature, merc, expected));
+        requireBoundsMatch(actual, expected);
+
+        REQUIRE(feature->getWorldBound(wgs84, actual));
+        REQUIRE(referenceFeatureWorldBound(*feature, wgs84, expected));
+        requireBoundsMatch(actual, expected);
+    }
+
+    SECTION("Single point, empty geometry, and null SRS edge cases")
+    {
+        osg::ref_ptr<Point> single = new Point();
+        single->push_back(osg::Vec3d(-73.985, 40.748, 100.0));
+        osg::ref_ptr<Feature> pointFeature = new Feature(single.get(), wgs84);
+
+        osg::BoundingSphered actual, expected;
+        REQUIRE(pointFeature->getWorldBound(wgs84, actual));
+        REQUIRE(referenceFeatureWorldBound(*pointFeature, wgs84, expected));
+        CHECK(actual.radius() == Approx(1.0));
+        requireBoundsMatch(actual, expected);
+
+        CHECK_FALSE(pointFeature->getWorldBound(nullptr, actual));
+
+        osg::ref_ptr<Feature> emptyFeature = new Feature(new LineString(), wgs84);
+        REQUIRE(emptyFeature->getWorldBound(wgs84, actual));
+        CHECK_FALSE(actual.valid());
+    }
+
+    SECTION("Partial transform failure falls back without corrupting valid vertices")
+    {
+        osg::ref_ptr<LineString> line = new LineString();
+        line->push_back(osg::Vec3d(-74.0, 40.7, 0.0));
+        line->push_back(osg::Vec3d(0.0, 90.0, 0.0)); // pole is invalid in Web Mercator
+        line->push_back(osg::Vec3d(-73.0, 41.0, 50.0));
+
+        osg::ref_ptr<Feature> feature = new Feature(line.get(), wgs84);
+        osg::BoundingSphered actual, expected;
+        REQUIRE(feature->getWorldBound(merc, actual));
+        REQUIRE(referenceFeatureWorldBound(*feature, merc, expected));
+        requireBoundsMatch(actual, expected);
     }
 }

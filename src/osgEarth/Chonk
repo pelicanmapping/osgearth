@@ -295,8 +295,10 @@ namespace osgEarth
             float far_pixel_scale = 0.0f, float near_pixel_scale = FLT_MAX);
 
         //! Replace compatible external instance batches with one ChonkDrawable.
-        //! Retains ordinary/unsupported content and tracks asset reload/unload
-        //! on update traversal. The shared factory must use the texture arena
+        //! Retains ordinary/unsupported content. The conversion happens once, here:
+        //! the input graph is read, not changed and not kept, and the result does not
+        //! follow later edits to it. The result keeps each
+        //! converted asset loaded. The shared factory must use the texture arena
         //! installed above the returned node. Paging/geo transforms stay outside.
         static osg::ref_ptr<osg::Node> convertExternalInstances(
             osg::Node* node, std::shared_ptr<ChonkFactory> factory);
@@ -305,17 +307,17 @@ namespace osgEarth
         //! as well as external instances. Converted draws may drop unsupported local render state.
         //! Set OSGEARTH_CHONK_ENFORCE_ELIGIBILITY=1 before startup to leave ineligible draws
         //! on their original path. Dynamic branches and paging boundaries retain their structure.
-        //! External reloads are tracked on update traversal.
+        //! Like convertExternalInstances, this converts once and does not keep the input graph.
         //! Leave a lone ordinary primitive set on its original draw path unless
-        //! the model also contains an instance batch. Multiple primitive sets can
-        //! still benefit from packing, even within one Geometry. Reloads recheck
-        //! this policy; explicit load/add/page-builder calls are unaffected.
+        //! the model also contains an instance batch; such a model is returned unchanged.
+        //! Multiple primitive sets can still benefit from packing, even within one Geometry.
+        //! Explicit load/add/page-builder calls are unaffected by this policy.
         //! The factory's arena must be installed above the result. Setting
         //! OSGEARTH_CHONK_GEOMETRY_PAGES=0 retains instance-only conversion.
         static osg::ref_ptr<osg::Node> convertScene(
             osg::Node* node, std::shared_ptr<ChonkFactory> factory);
 
-        //! Convert a scene using caller-reserved bins for front-face and two-sided draws, including after reloads.
+        //! Convert a scene using caller-reserved bins for front-face and two-sided draws.
         //! Bins must be distinct and exclusive to the factory's texture arena; other semantics match convertScene.
         static osg::ref_ptr<osg::Node> convertScene(osg::Node* node, std::shared_ptr<ChonkFactory> factory,
             int renderBin, int twoSidedRenderBin);

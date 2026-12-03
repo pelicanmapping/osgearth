@@ -60,7 +60,6 @@
  *   gltfSkipPBRTextures                load base color textures only
  *   gltfSkipNormals                    do not generate missing normals
  *   gltfIgnoreUnlit                    treat KHR_materials_unlit materials as lit
- *   gltfForceReload                    bypass the shared material cache
  *   gltfDisableExternalAssetInstancing one ExternalNode per external reference
  */
 
@@ -140,7 +139,6 @@ public:
         bool skipPBRTextures = false;
         bool skipNormals = false;
         bool ignoreUnlit = false;
-        bool forceReload = false;
         bool prepareTextures = false;
         bool instanceExternalAssets = true;
 
@@ -159,7 +157,6 @@ public:
                 else if (token == "gltfSkipPBRTextures") flags.skipPBRTextures = true;
                 else if (token == "gltfSkipNormals") flags.skipNormals = true;
                 else if (token == "gltfIgnoreUnlit") flags.ignoreUnlit = true;
-                else if (token == "gltfForceReload") flags.forceReload = true;
                 else if (token == "gltfPrepareTextures") flags.prepareTextures = true;
                 else if (token == "gltfDisableExternalAssetInstancing") flags.instanceExternalAssets = false;
             }
@@ -938,7 +935,6 @@ public:
                 // contribute only their default scene in glTF space.
                 appendOption(options.get(), "gltfZUp");
                 appendOption(options.get(), "gltfDefaultSceneOnly");
-                removeOption(options.get(), "gltfForceReload");
                 // Absolute FrontFace state inside the asset depends on the
                 // cumulative parity, which also identifies its shared cache variant.
                 if (reversed) appendOption(options.get(), "gltfParentReversesWinding");
@@ -1626,7 +1622,7 @@ public:
             const std::string key = _textureCache ? materialKey(material) : std::string();
             const bool shared = !key.empty();
             osg::ref_ptr<osgEarth::PBRTexture> result;
-            if (shared && !_flags.forceReload)
+            if (shared)
             {
                 std::lock_guard<std::mutex> lock(_textureCache->mutex());
                 auto found = _textureCache->find(key);
@@ -1643,7 +1639,7 @@ public:
                     std::lock_guard<std::mutex> lock(_textureCache->mutex());
                     auto& entry = (*_textureCache)[key];
                     osg::ref_ptr<osgEarth::PBRTexture> existing;
-                    if (!_flags.forceReload && entry.lock(existing)) result = existing;
+                    if (entry.lock(existing)) result = existing;
                     else entry = result.get();
                 }
             }

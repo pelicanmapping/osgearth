@@ -298,7 +298,9 @@ TEST_CASE("Chonk radius contains rotated scaled and sheared instances", "[chonk]
     }
 }
 
-TEST_CASE("Chonk cell conversion preserves placements and asset reloads", "[chonk]")
+// A converted cell is a one-time snapshot of its source graph. It must not change that graph, and it
+// must outlive it: the cell keeps the external asset loaded until the cell itself goes away.
+TEST_CASE("Chonk cell conversion preserves placements and keeps its asset loaded", "[chonk]")
 {
     ChonkTest::AssetFile file;
     REQUIRE(file.write(ChonkTest::mesh()));
@@ -324,42 +326,36 @@ TEST_CASE("Chonk cell conversion preserves placements and asset reloads", "[chon
     const auto before = find.drawables[0]->getBoundingBox();
     REQUIRE(before.xMin() == Approx(-10.0f));
     REQUIRE(source->getNumChildren() == 2); // borrowed graph remains intact
+    REQUIRE(external->getNumChildren() == 1); // and can still draw itself
 
-    REQUIRE(ExternalAssetManager::instance().unload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::FindDrawables unloaded;
-    result->accept(unloaded);
-    REQUIRE(unloaded.drawables.empty());
-
-    auto larger = ChonkTest::mesh();
-    auto* vertices = static_cast<osg::Vec3Array*>(larger->getVertexArray());
-    for (auto& v : *vertices) v *= 2.0f;
-    REQUIRE(file.write(larger));
-    REQUIRE(ExternalAssetManager::instance().reload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::FindDrawables reloaded;
-    result->accept(reloaded);
-    REQUIRE(reloaded.drawables.size() == 1);
-    REQUIRE(reloaded.drawables[0]->getNumInstances() == 2);
-    REQUIRE(reloaded.drawables[0]->getBoundingBox().xMin() < before.xMin());
-
+    // Later edits to the source graph do not reach the converted cell.
     matrices.push_back(osg::Matrixf::translate(20,0,0));
     external->setMatrices(matrices);
     ChonkTest::update(result);
-    ChonkTest::FindDrawables edited;
-    result->accept(edited);
-    REQUIRE(edited.drawables.size() == 1);
-    REQUIRE(edited.drawables[0]->getNumInstances() == 3);
+    REQUIRE(find.drawables[0]->getNumInstances() == 2);
 
-    // Unsupported transparency stays on the ordinary path after a reload.
-    larger->getOrCreateStateSet()->setMode(GL_BLEND, osg::StateAttribute::ON);
-    REQUIRE(file.write(larger));
-    REQUIRE(ExternalAssetManager::instance().reload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::FindDrawables fallback;
-    result->accept(fallback);
-    REQUIRE(fallback.drawables.empty());
-    REQUIRE(result->getBound().valid());
+    // The cell alone keeps the asset loaded once the source graph is gone.
+    auto& manager = ExternalAssetManager::instance();
+    const unsigned loaded = manager.getNumLoadedAssets();
+    source = nullptr;
+    external = nullptr;
+    REQUIRE(manager.getNumLoadedAssets() == loaded);
+    find.drawables.clear();
+    result = nullptr;
+    if (!manager.getKeepLoaded())
+        REQUIRE(manager.getNumLoadedAssets() == loaded - 1);
+
+    // Unsupported transparency stays on the ordinary path.
+    auto blended = ChonkTest::mesh();
+    blended->getOrCreateStateSet()->setMode(GL_BLEND, osg::StateAttribute::ON);
+    ChonkTest::AssetFile blendedFile;
+    REQUIRE(blendedFile.write(blended));
+    osg::ref_ptr<InstancedExternalNode> blendedExternal = new InstancedExternalNode(blendedFile.path, matrices);
+    auto fallback = ChonkFactory::convertExternalInstances(blendedExternal, factory);
+    ChonkTest::FindDrawables fallbackFind;
+    fallback->accept(fallbackFind);
+    REQUIRE(fallbackFind.drawables.empty());
+    REQUIRE(fallback->getBound().valid());
 }
 
 TEST_CASE("Chonk external instance eligibility restrictions are opt-in", "[chonk]")

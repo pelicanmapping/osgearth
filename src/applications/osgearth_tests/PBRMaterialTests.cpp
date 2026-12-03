@@ -203,11 +203,8 @@ TEST_CASE("glTF converts channels and factors to shared PBR materials", "[pbr][g
 
     auto again = fixture.load();
     REQUIRE(material(again[0]) == texture);
-    auto reload = fixture.load("gltfForceReload");
-    REQUIRE(material(reload[0]) != texture);
-    REQUIRE(material(fixture.load()[0]) == material(reload[0]));
     fixture.json["materials"][0u]["pbrMetallicRoughness"]["roughnessFactor"] = .75;
-    REQUIRE(material(fixture.load()[0]) != material(reload[0]));
+    REQUIRE(material(fixture.load()[0]) != texture);
 
     auto skip = fixture.load("gltfSkipPBRTextures");
     REQUIRE(material(skip[0])->albedo.valid());

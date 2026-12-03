@@ -20,9 +20,9 @@ using namespace osgEarth::Threading;
 
 namespace
 {
-    //! Converts compatible model branches while retaining instance semantics, unsupported state, and asset reloads.
+    //! Converts compatible model branches while retaining instance semantics and unsupported state.
     //! A local origin keeps RTC/ECEF translations out of float placements; the tile transform stays above this node.
-    //! Paging jobs own their conversion graphs; the returned graph retains the shared factory for later updates.
+    //! Paging jobs own their conversion graphs; the returned graph retains the shared factory, not the input graph.
     osg::ref_ptr<osg::Node> convertContent(osg::Node* node, const std::shared_ptr<ChonkFactory>& factory,
         int renderBin, int twoSidedRenderBin)
     {

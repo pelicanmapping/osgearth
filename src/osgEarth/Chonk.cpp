@@ -1166,22 +1166,15 @@ namespace
     // not use this policy. No geometry/material encoding or GL work occurs here.
     struct SceneBatchingCheck : osg::NodeVisitor
     {
-        struct Dependency {
-            osg::ref_ptr<ExternalNode> node;
-            osg::ref_ptr<osg::Node> payload;
-        };
         unsigned draws = 0;
         bool instanced = false;
-        std::vector<Dependency> dependencies;
 
-        // Include masked branches conservatively; stop counting once batching
-        // may help. Retain snapshots only when a singleton needs reload tracking.
+        // Include masked branches conservatively; stop counting once batching may help.
         SceneBatchingCheck() : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN) { setNodeMaskOverride(~0u); }
         // Existing instance batches keep their conversion policy, including a
         // single prototype used by many placements and an adjacent unique mesh.
         bool canBatch() const { return instanced || draws > 1; }
         // Count external payloads without flattening or modifying their wrappers.
-        // Empty/singleton ordinary assets remain observable for later reloads.
         void apply(osg::Node& node) override
         {
             if (canBatch()) return;
@@ -1189,9 +1182,7 @@ namespace
                 instanced = true;
             else if (auto* external = dynamic_cast<ExternalNode*>(&node))
             {
-                auto payload = external->getExternalNode();
-                dependencies.push_back({external, payload});
-                if (payload) payload->accept(*this);
+                if (auto payload = external->getExternalNode()) payload->accept(*this);
             }
             else traverse(node);
         }
@@ -1203,7 +1194,7 @@ namespace
     };
 
     // Accumulate a cell's unique meshes in capped pages, retaining original
-    // geometry on individual append failures. Used only during rebuild/update.
+    // geometry on individual append failures. Used only during conversion.
     struct ScenePages
     {
         ChonkFactory& factory;
@@ -1243,32 +1234,28 @@ namespace
         }
     };
 
-    // The containing cell owns the source wrappers, so manager-wide reloads
-    // and unloads still reach this consumer. Only rendering children change.
+    // A converted cell. Chonk drawables draw the source graph's compatible content, and whatever
+    // could not be converted stays on its original path as a child. The conversion runs once, in the
+    // constructor. The source graph is only read and is not kept, so the cell does not follow later
+    // edits to it or to its external assets.
     class ExternalChonkGroup : public osg::Group
     {
     public:
-        // Own the borrowed graph/factory until all converted geometry is retired.
+        // Converts the source graph. Shares the factory until all converted geometry is retired.
         ExternalChonkGroup(osg::Node* source, std::shared_ptr<ChonkFactory> factory, bool packUnique = false,
             int renderBin = 3, int twoSidedRenderBin = 4) :
-            _source(source), _factory(std::move(factory)), _packUnique(packUnique),
+            _factory(std::move(factory)), _packUnique(packUnique),
             _renderBin(renderBin), _twoSidedRenderBin(twoSidedRenderBin)
         {
             setName(source->getName() + " Chonk geometry");
-            setUpdateCallback(new LambdaCallback<>([this](osg::NodeVisitor&)
-                { refresh(); return true; }));
-            rebuild();
+            build(source);
         }
 
     private:
-        struct Dependency {
-            osg::ref_ptr<InstancedExternalNode> node;
-            std::uint64_t revision;
-        };
-        osg::ref_ptr<osg::Node> _source;
         std::shared_ptr<ChonkFactory> _factory;
-        std::vector<Dependency> _dependencies;
-        std::vector<SceneBatchingCheck::Dependency> _ordinaryDependencies;
+        // Keeps each converted external asset loaded. The nodes that referenced it go away with the
+        // source graph, and the factory finds an asset's Chonk again only while the asset is alive.
+        std::vector<osg::ref_ptr<osg::Referenced>> _assets;
         bool _packUnique;
         const int _renderBin, _twoSidedRenderBin;
 
@@ -1291,7 +1278,6 @@ namespace
             if (auto* external = dynamic_cast<InstancedExternalNode*>(node))
             {
                 auto payload = external->getExternalNode();
-                _dependencies.push_back({external, external->getRenderRevision()});
                 if (!payload || !external->isUsingHardwareInstancing() || node->getNodeMask() != ~0u)
                     return node;
                 for (const auto& matrix : external->getMatrices())
@@ -1306,6 +1292,7 @@ namespace
                 if (!chonk) return node;
                 for (const auto& matrix : external->getMatrices())
                     drawable->add(chonk, osg::Matrixf(osg::Matrixd(matrix) * parent));
+                _assets.push_back(external->getAssetReference());
                 return nullptr;
             }
 
@@ -1340,8 +1327,8 @@ namespace
                 if (auto* external = dynamic_cast<ExternalNode*>(node))
                 {
                     auto payload = external->getExternalNode();
-                    _ordinaryDependencies.push_back({external, payload});
                     if (!payload) return node;
+                    _assets.push_back(external->getAssetReference());
                     auto residual = convert(payload, parent, drawable, effective, oneSided, twoSided);
                     if (!residual) return nullptr;
                     osg::ref_ptr<osg::Group> copy = new osg::Group(*external, osg::CopyOp::SHALLOW_COPY);
@@ -1381,27 +1368,11 @@ namespace
             return copy->getNumChildren() ? copy.get() : nullptr;
         }
 
-        // Rebuild after load/reload, publishing only complete pages and retaining
-        // fallback branches. Cull modes use separate ordinary OSG state groups.
-        void rebuild()
+        // Converts the source graph into this group's children, publishing only complete pages and
+        // retaining fallback branches. Cull modes use separate ordinary OSG state groups. If a page
+        // cannot be published, the whole source graph becomes the only child and draws as it was.
+        void build(osg::Node* source)
         {
-            _dependencies.clear();
-            _ordinaryDependencies.clear();
-            if (_packUnique)
-            {
-                SceneBatchingCheck check;
-                _source->accept(check);
-                if (!check.canBatch())
-                {
-                    // Keep the original graph/state and allocate no Chonk pages.
-                    // A reload may turn this singleton into a useful batch, so
-                    // retain its external wrappers and reconsider on update.
-                    _ordinaryDependencies = std::move(check.dependencies);
-                    removeChildren(0, getNumChildren());
-                    addChild(_source);
-                    return;
-                }
-            }
             osg::ref_ptr<ChonkDrawable> drawable = new ChonkDrawable(_renderBin);
             drawable->setName(getName());
             osg::ref_ptr<ChonkDrawable> doubleSided;
@@ -1415,7 +1386,7 @@ namespace
                 frontPages.reset(new ScenePages(*_factory, drawable));
                 bothPages.reset(new ScenePages(*_factory, doubleSided));
             }
-            auto residual = convert(_source.get(), osg::Matrixd(), drawable.get(), nullptr,
+            auto residual = convert(source, osg::Matrixd(), drawable.get(), nullptr,
                 frontPages.get(), bothPages.get());
             if (_packUnique)
             {
@@ -1424,10 +1395,14 @@ namespace
             }
             if (_packUnique && (!frontPages->valid || !bothPages->valid))
             {
-                removeChildren(0, getNumChildren());
-                addChild(_source);
+                // The source graph holds its own asset references.
+                _assets.clear();
+                addChild(source);
                 return;
             }
+            // Many batches in one cell reference the same asset; one reference each is enough.
+            std::sort(_assets.begin(), _assets.end());
+            _assets.erase(std::unique(_assets.begin(), _assets.end()), _assets.end());
             // Both drawables are complete. Index them here so that no intersection has to.
             drawable->buildIntersectionIndex();
             if (doubleSided)
@@ -1438,7 +1413,6 @@ namespace
             rendered->getOrCreateStateSet()->setAttributeAndModes(new osg::CullFace(osg::CullFace::BACK));
             rendered->getOrCreateStateSet()->setAttribute(new osg::FrontFace(osg::FrontFace::COUNTER_CLOCKWISE));
             if (!drawable->empty()) rendered->addChild(drawable);
-            removeChildren(0, getNumChildren());
             if (residual) addChild(residual);
             if (!drawable->empty()) addChild(rendered);
             if (doubleSided && !doubleSided->empty())
@@ -1452,21 +1426,6 @@ namespace
             if (_packUnique)
                 OE_DEBUG << LC << getName() << ": packed " << frontPages->count + bothPages->count
                     << " ordinary meshes" << std::endl;
-        }
-
-        // Ordinary assets publish new payload pointers on reload/unload; retain
-        // their wrappers so the manager can still notify this converted cell.
-        void refresh()
-        {
-            bool changed = false;
-            for (auto& dependency : _dependencies)
-            {
-                dependency.node->refresh();
-                changed |= dependency.node->getRenderRevision() != dependency.revision;
-            }
-            for (auto& dependency : _ordinaryDependencies)
-                changed |= dependency.node->getExternalNode() != dependency.payload;
-            if (changed) rebuild();
         }
     };
 }
@@ -1576,6 +1535,10 @@ ChonkGeometryPageBuilder::finish()
     if (!page || page->_meshes.empty())
         return {};
 
+    // The page is complete and lives as long as its tile; give back what vector growth over-allocated.
+    page->_storage->_vbo_store.shrink_to_fit();
+    page->_storage->_ebo_store.shrink_to_fit();
+
     // Intersections need each mesh as plain geometry with a KdTree. Make them here, while
     // loading, so that no query has to. A page stores each mesh's indices relative to that
     // mesh's first vertex.
@@ -1648,9 +1611,8 @@ ChonkFactory::convertScene(osg::Node* node, std::shared_ptr<ChonkFactory> factor
     {
         SceneBatchingCheck check;
         node->accept(check);
-        // Static singleton models need neither conversion nor an update wrapper.
-        // External assets retain the wrapper so reloads can change this decision.
-        if (!check.canBatch() && check.dependencies.empty()) return node;
+        // A singleton model keeps its original graph and state, and allocates no Chonk pages.
+        if (!check.canBatch()) return node;
     }
     return new ExternalChonkGroup(node, std::move(factory), packUnique, renderBin, twoSidedRenderBin);
 }

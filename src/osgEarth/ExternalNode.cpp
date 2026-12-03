@@ -19,7 +19,6 @@
 #include <osgDB/Registry>
 
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <exception>
 #include <map>
@@ -112,36 +111,6 @@ namespace
                 << static_cast<const void*>(URIPostReadCallback::from(options));
         }
         return key.str();
-    }
-
-    bool optionPresent(const std::string& options, const std::string& option)
-    {
-        std::string::size_type pos = 0;
-        while ((pos = options.find(option, pos)) != std::string::npos)
-        {
-            const bool startsToken =
-                pos == 0 || std::isspace(static_cast<unsigned char>(options[pos - 1]));
-            const std::string::size_type end = pos + option.size();
-            const bool endsToken =
-                end == options.size() ||
-                std::isspace(static_cast<unsigned char>(options[end]));
-            if (startsToken && endsToken)
-                return true;
-            pos = end;
-        }
-        return false;
-    }
-
-    void appendOption(osgDB::Options* options, const std::string& option)
-    {
-        if (!options || optionPresent(options->getOptionString(), option))
-            return;
-
-        std::string value = options->getOptionString();
-        if (!value.empty() && !std::isspace(static_cast<unsigned char>(value.back())))
-            value += ' ';
-        value += option;
-        options->setOptionString(value);
     }
 
     thread_local std::vector<std::string> s_loadStack;
@@ -379,15 +348,6 @@ namespace osgEarth
             return _error;
         }
 
-        void snapshot(
-            osg::ref_ptr<osg::Node>& node,
-            std::uint64_t& revision) const
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            node = _node;
-            revision = _revision;
-        }
-
         void getInfo(ExternalAssetManager::AssetInfo& info) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
@@ -395,7 +355,6 @@ namespace osgEarth
             info.filename = _resolvedFilename;
             info.lastError = _error;
             info.loaded = _node.valid();
-            info.revision = _revision;
             info.modelVertexCount = _vertexCount;
             info.modelTriangleCount = _triangleCount;
 
@@ -429,36 +388,20 @@ namespace osgEarth
                 info.modelTriangleCount, info.placementCount);
         }
 
-        void payloadSnapshot(
-            osg::ref_ptr<osg::Node>& node,
-            std::uint64_t& vertexCount,
-            std::uint64_t& triangleCount) const
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            node = _node;
-            vertexCount = _vertexCount;
-            triangleCount = _triangleCount;
-        }
-
-        bool getInstancingTemplate(
-            std::uint64_t revision,
+        void getInstancingTemplate(
             bool& ready,
             osg::ref_ptr<osg::Node>& node,
             unsigned& geometryCount,
             std::string& error) const
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            if (revision != _revision)
-                return false;
             ready = _instancingTemplateReady;
             node = _instancingTemplate;
             geometryCount = _instancingTemplateGeometryCount;
             error = _instancingTemplateError;
-            return true;
         }
 
-        bool installInstancingTemplate(
-            std::uint64_t revision,
+        void installInstancingTemplate(
             osg::Node* candidate,
             unsigned candidateGeometryCount,
             const std::string& candidateError,
@@ -467,8 +410,6 @@ namespace osgEarth
             std::string& installedError)
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            if (revision != _revision)
-                return false;
             if (!_instancingTemplateReady)
             {
                 _instancingTemplate = candidate;
@@ -479,7 +420,6 @@ namespace osgEarth
             installed = _instancingTemplate;
             installedGeometryCount = _instancingTemplateGeometryCount;
             installedError = _instancingTemplateError;
-            return true;
         }
 
         void addClient(ExternalAssetSlot* client)
@@ -524,6 +464,8 @@ namespace osgEarth
                 _clients.end());
         }
 
+        // Records the outcome of a read and hands the graph to every node that references this
+        // asset. A published graph is final: the manager never reads a loaded asset again.
         void publish(
             osg::Node* node,
             const std::string& error,
@@ -533,20 +475,10 @@ namespace osgEarth
             std::vector<osg::ref_ptr<ExternalAssetSlot>> clients;
             {
                 std::lock_guard<std::mutex> lock(_mutex);
-                const bool preserveInstancingTemplate =
-                    !error.empty() && node != nullptr && node == _node.get();
                 _node = node;
                 _error = error;
                 _vertexCount = vertexCount;
                 _triangleCount = triangleCount;
-                if (!preserveInstancingTemplate)
-                {
-                    _instancingTemplate = nullptr;
-                    _instancingTemplateGeometryCount = 0u;
-                    _instancingTemplateError.clear();
-                    _instancingTemplateReady = false;
-                }
-                ++_revision;
                 for (auto i = _clients.begin(); i != _clients.end();)
                 {
                     osg::ref_ptr<ExternalAssetSlot> client;
@@ -575,7 +507,6 @@ namespace osgEarth
         osg::ref_ptr<osg::Node> _node;
         std::vector<osg::observer_ptr<ExternalAssetSlot>> _clients;
         std::string _error;
-        std::uint64_t _revision = 0u;
         std::uint64_t _vertexCount = 0u;
         std::uint64_t _triangleCount = 0u;
         osg::ref_ptr<osg::Node> _instancingTemplate;
@@ -590,33 +521,12 @@ struct ExternalAssetManager::Impl
     mutable std::mutex assetsMutex;
     mutable std::recursive_mutex loadMutex;
     mutable std::map<std::string, osg::observer_ptr<ExternalAsset>> assets;
+    // Which assets each asset's file references. Kept for the diagnostics in getAssets().
     mutable std::map<std::string, std::set<std::string>> dependencies;
     // Protected by assetsMutex. Keep the asset itself alive so its canonical
     // graph and shared instancing template both survive tile eviction.
     bool keepLoaded = false;
     std::map<std::string, osg::ref_ptr<ExternalAsset>> retainedAssets;
-
-    bool hasPath(
-        const std::string& start,
-        const std::string& target) const
-    {
-        std::set<std::string> visited;
-        std::vector<std::string> pending(1u, start);
-        while (!pending.empty())
-        {
-            const std::string current = pending.back();
-            pending.pop_back();
-            if (current == target)
-                return true;
-            if (!visited.insert(current).second)
-                continue;
-
-            auto i = dependencies.find(current);
-            if (i != dependencies.end())
-                pending.insert(pending.end(), i->second.begin(), i->second.end());
-        }
-        return false;
-    }
 
     void removeDependencies(const std::string& key) const
     {
@@ -770,15 +680,13 @@ ExternalAssetManager::acquire(
     osg::ref_ptr<osgDB::Options> localOptions =
         Registry::cloneOrCreateOptions(options);
     // This manager is the authoritative node cache. A URI result cache would
-    // strongly retain and replay stale graphs after unload/reload, so do not
+    // strongly retain a graph after its last reference is gone, so do not
     // retain it in the managed options or pass it to nested readers.
     localOptions->removePluginData("osgEarth::URIResultCache");
     const std::string resolved = resolveFilename(filename, localOptions.get());
     const std::string key = makeKey(resolved, localOptions.get());
 
     // Loads are serialized, so this lock also protects the dependency graph.
-    // Tracking committed edges catches a new cycle during hot reload even
-    // when the referenced asset is already loaded and causes no recursion.
     std::lock_guard<std::recursive_mutex> loadLock(_impl->loadMutex);
     std::lock_guard<std::mutex> assetsLock(_impl->assetsMutex);
 
@@ -790,10 +698,9 @@ ExternalAssetManager::acquire(
         _impl->assets.erase(i);
     }
 
-    const bool recursive = isLoadingOnThisThread(key);
-    const bool closesCommittedCycle =
-        !s_loadStack.empty() && _impl->hasPath(key, s_loadStack.back());
-    if (recursive || closesCommittedCycle)
+    // An asset is read once, so a cycle can only show up as a file that is still being read
+    // further up this thread's load stack.
+    if (isLoadingOnThisThread(key))
     {
         error = "Cyclical external asset reference to " + filename;
         OE_WARN << LC << error << std::endl;
@@ -813,7 +720,7 @@ ExternalAssetManager::acquire(
 }
 
 bool
-ExternalAssetManager::load(ExternalAsset* asset, bool forceReload)
+ExternalAssetManager::load(ExternalAsset* asset)
 {
     if (!asset)
         return false;
@@ -823,20 +730,14 @@ ExternalAssetManager::load(ExternalAsset* asset, bool forceReload)
     // and cache lookups do not take this lock.
     std::lock_guard<std::recursive_mutex> loadLock(_impl->loadMutex);
 
-    if (!forceReload && asset->node().valid())
+    if (asset->node().valid())
         return true;
 
     if (isLoadingOnThisThread(asset->_key))
         return false;
 
     // Dependency discovery happens through acquire() calls made by the nested
-    // reader. Commit those edges only if the replacement graph loads fully;
-    // a failed authoring reload keeps both the last-good graph and its edges.
-    const auto oldDependencies = _impl->dependencies.find(asset->_key);
-    const bool hadOldDependencies =
-        oldDependencies != _impl->dependencies.end();
-    const std::set<std::string> previousDependencies =
-        hadOldDependencies ? oldDependencies->second : std::set<std::string>();
+    // reader. The edges stay only if the graph loads.
     _impl->dependencies[asset->_key].clear();
 
     LoadStackGuard stackGuard(asset->_key);
@@ -849,17 +750,10 @@ ExternalAssetManager::load(ExternalAsset* asset, bool forceReload)
         static_cast<osgDB::Options::CacheHintOptions>(
             cacheHints & ~static_cast<unsigned int>(osgDB::Options::CACHE_NODES)));
 
-    // A previous not-found result may have put this URI on osgEarth's
-    // blacklist. Every call that reaches this point is an explicit request to
-    // read the asset (including load() after an author recreates a file), so
-    // let it retry without clearing unrelated blacklist entries.
+    // An earlier failed read may have put this URI on osgEarth's blacklist.
+    // Every call that reaches this point is a new node asking for the asset,
+    // so let it retry without clearing unrelated blacklist entries.
     Registry::instance()->unblacklist(asset->_resolvedFilename);
-    if (forceReload)
-    {
-        osgDB::Registry::instance()->removeFromObjectCache(
-            asset->_resolvedFilename, options.get());
-        appendOption(options.get(), "gltfForceReload");
-    }
 
     ReadResult result;
     try
@@ -892,100 +786,16 @@ ExternalAssetManager::load(ExternalAsset* asset, bool forceReload)
         return true;
     }
 
-    if (hadOldDependencies)
-        _impl->dependencies[asset->_key] = previousDependencies;
-    else
-        _impl->dependencies.erase(asset->_key);
+    _impl->dependencies.erase(asset->_key);
 
     std::string error = result.errorDetail();
     if (error.empty())
         error = result.getResultCodeString();
     error = "Failed to load external asset " + asset->_resolvedFilename +
         ": " + error;
-    // A transient authoring error should not make every live reference
-    // disappear. Forced reloads retain the last good graph and expose the
-    // failure through getLastError(); first loads still remain empty.
-    osg::ref_ptr<osg::Node> lastGood;
-    std::uint64_t vertexCount = 0u;
-    std::uint64_t triangleCount = 0u;
-    if (forceReload)
-    {
-        asset->payloadSnapshot(lastGood, vertexCount, triangleCount);
-    }
-    asset->publish(lastGood.get(), error, vertexCount, triangleCount);
+    asset->publish(nullptr, error, 0u, 0u);
     OE_WARN << LC << error << std::endl;
     return false;
-}
-
-bool
-ExternalAssetManager::unload(ExternalAsset* asset)
-{
-    if (!asset)
-        return false;
-    osg::ref_ptr<ExternalAsset> keepAlive = asset;
-    std::lock_guard<std::recursive_mutex> loadLock(_impl->loadMutex);
-    osgDB::Registry::instance()->removeFromObjectCache(
-        asset->_resolvedFilename, asset->_options.get());
-    asset->publish(nullptr, std::string(), 0u, 0u);
-    _impl->dependencies.erase(asset->_key);
-    {
-        std::lock_guard<std::mutex> lock(_impl->assetsMutex);
-        _impl->retainedAssets.erase(asset->_key);
-    }
-    return true;
-}
-
-unsigned
-ExternalAssetManager::reload(
-    const std::string& filename,
-    const osgDB::Options* options)
-{
-    const std::string resolved = resolveFilename(filename, options);
-    const std::string canonical = canonicalFilename(resolved);
-    unsigned count = 0u;
-    for (auto& asset : _impl->liveAssets())
-    {
-        if (canonicalFilename(asset->_resolvedFilename) == canonical &&
-            load(asset.get(), true))
-            ++count;
-    }
-    return count;
-}
-
-unsigned
-ExternalAssetManager::unload(
-    const std::string& filename,
-    const osgDB::Options* options)
-{
-    const std::string resolved = resolveFilename(filename, options);
-    const std::string canonical = canonicalFilename(resolved);
-    unsigned count = 0u;
-    for (auto& asset : _impl->liveAssets())
-    {
-        if (canonicalFilename(asset->_resolvedFilename) == canonical &&
-            unload(asset.get()))
-            ++count;
-    }
-    return count;
-}
-
-unsigned
-ExternalAssetManager::reloadAll()
-{
-    unsigned count = 0u;
-    for (auto& asset : _impl->liveAssets())
-    {
-        if (load(asset.get(), true))
-            ++count;
-    }
-    return count;
-}
-
-void
-ExternalAssetManager::unloadAll()
-{
-    for (auto& asset : _impl->liveAssets())
-        unload(asset.get());
 }
 
 unsigned
@@ -1068,48 +878,7 @@ ExternalNode::setFileName(
         return false;
 
     attach(asset.get());
-    return ExternalAssetManager::instance().load(asset.get(), false);
-}
-
-bool
-ExternalNode::load()
-{
-    if (!_asset.valid())
-    {
-        if (_filename.empty())
-            return false;
-
-        osg::ref_ptr<ExternalAsset> asset =
-            ExternalAssetManager::instance().acquire(
-                _filename, _readOptions.get(), _localError);
-        if (!asset.valid())
-            return false;
-        attach(asset.get());
-    }
-    const bool loaded =
-        ExternalAssetManager::instance().load(_asset.get(), false);
-    if (loaded)
-    {
-        _slot->setNode(_asset->node().get());
-        ensureSlot();
-    }
-    return loaded;
-}
-
-bool
-ExternalNode::reload()
-{
-    ensureSlot();
-    return _asset.valid() &&
-        ExternalAssetManager::instance().load(_asset.get(), true);
-}
-
-void
-ExternalNode::unload()
-{
-    ensureSlot();
-    if (_asset.valid())
-        ExternalAssetManager::instance().unload(_asset.get());
+    return ExternalAssetManager::instance().load(asset.get());
 }
 
 bool
@@ -1124,6 +893,12 @@ ExternalNode::getExternalNode() const
     return _asset.valid() ? _asset->node() : osg::ref_ptr<osg::Node>();
 }
 
+osg::ref_ptr<osg::Referenced>
+ExternalNode::getAssetReference() const
+{
+    return _asset;
+}
+
 std::string
 ExternalNode::getLastError() const
 {
@@ -1133,38 +908,19 @@ ExternalNode::getLastError() const
 }
 
 void
-ExternalNode::getAssetSnapshot(
-    osg::ref_ptr<osg::Node>& node,
-    std::uint64_t& revision) const
-{
-    if (_asset.valid())
-    {
-        _asset->snapshot(node, revision);
-    }
-    else
-    {
-        node = nullptr;
-        revision = 0u;
-    }
-}
-
-bool
 ExternalNode::getInstancingTemplate(
-    std::uint64_t revision,
     bool& ready,
     osg::ref_ptr<osg::Node>& node,
     unsigned& geometryCount,
     std::string& error) const
 {
-    if (!_asset.valid())
-        return false;
-    return _asset->getInstancingTemplate(
-        revision, ready, node, geometryCount, error);
+    ready = false;
+    if (_asset.valid())
+        _asset->getInstancingTemplate(ready, node, geometryCount, error);
 }
 
-bool
+void
 ExternalNode::installInstancingTemplate(
-    std::uint64_t revision,
     osg::Node* candidate,
     unsigned candidateGeometryCount,
     const std::string& candidateError,
@@ -1172,10 +928,7 @@ ExternalNode::installInstancingTemplate(
     unsigned& installedGeometryCount,
     std::string& installedError)
 {
-    if (!_asset.valid())
-        return false;
-    return _asset->installInstancingTemplate(
-        revision,
+    _asset->installInstancingTemplate(
         candidate,
         candidateGeometryCount,
         candidateError,

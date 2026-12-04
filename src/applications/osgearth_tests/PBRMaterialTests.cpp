@@ -183,7 +183,9 @@ TEST_CASE("glTF converts channels and factors to shared PBR materials", "[pbr][g
     REQUIRE(material(geometries[1]) == texture);
     REQUIRE(geometries[0]->getStateSet()->getUniform("oe_gltf_pbr_flags") == nullptr);
     VirtualProgram::ShaderMap shaders;
-    VirtualProgram::get(geometries[0]->getStateSet())->getShaderMap(shaders);
+    auto* contentState = stateWithProgram(geometries[0]);
+    REQUIRE(contentState != nullptr);
+    VirtualProgram::get(contentState)->getShaderMap(shaders);
     for (const auto& shader : shaders)
         REQUIRE(shader.second._shader->getName().find("oe_gltf_") == std::string::npos);
     REQUIRE(texture->albedo->getInternalFormat() == GL_SRGB8_ALPHA8);

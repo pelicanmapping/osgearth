@@ -35,7 +35,8 @@
  *
  * Supported extensions: KHR_mesh_quantization, KHR_texture_basisu,
  * EXT_texture_webp, EXT_meshopt_compression, EXT_mesh_gpu_instancing,
- * KHR_materials_unlit, KHR_draco_mesh_compression (when built with Draco),
+ * KHR_materials_unlit, KHR_gaussian_splatting (including SPZ when built with libspz),
+ * KHR_draco_mesh_compression (when built with Draco),
  * and the glTF 2.1 core externalAssets / files properties. Skins,
  * animations, morph targets, cameras and lights are ignored.
  *
@@ -64,6 +65,7 @@
  */
 
 #include <cgltf.h>
+#include "GaussianSplats.h"
 #include <stb_image.h>
 
 #ifdef OSGEARTH_GLTF_HAVE_MESHOPT
@@ -365,7 +367,8 @@ public:
                 }
                 if (std::strcmp(name, "KHR_mesh_quantization") == 0 || std::strcmp(name, "KHR_texture_basisu") == 0 ||
                     std::strcmp(name, "EXT_texture_webp") == 0 || std::strcmp(name, "EXT_mesh_gpu_instancing") == 0 ||
-                    std::strcmp(name, "KHR_materials_unlit") == 0)
+                    std::strcmp(name, "KHR_materials_unlit") == 0 || std::strcmp(name, gltf::splatExtension) == 0 ||
+                    std::strcmp(name, gltf::spzExtension) == 0)
                     continue;
                 OE_WARN << LC << location << " requires the unsupported extension " << name << "; loading it anyway" << std::endl;
             }
@@ -462,6 +465,9 @@ public:
 
         bool loadBuffers(const std::string& location, const osgDB::Options* options)
         {
+            bool spz = false;
+            for (cgltf_size i = 0; i < data->extensions_used_count; ++i)
+                if (std::strcmp(data->extensions_used[i], gltf::spzExtension) == 0) spz = true;
             for (cgltf_size i = 0; i < data->buffers_count; ++i)
             {
                 cgltf_buffer& buffer = data->buffers[i];
@@ -494,7 +500,13 @@ public:
                 }
 
                 const std::string uri = resolveURI(buffer.uri, location);
-                osgEarth::ReadResult rr = osgEarth::URI(uri).readString(options);
+                osg::ref_ptr<osgDB::Options> bufferOptions;
+                if (spz && !osgDB::containsServerAddress(uri))
+                {
+                    bufferOptions = osgEarth::Registry::instance()->cloneOrCreateOptions(options);
+                    bufferOptions->setPluginStringData("osgEarth.expectedBufferSize", std::to_string(buffer.size));
+                }
+                osgEarth::ReadResult rr = osgEarth::URI(uri).readString(bufferOptions.valid() ? bufferOptions.get() : options);
                 if (rr.failed())
                     return fail("cannot read buffer " + uri + " (" + osgEarth::ReadResult::getResultCodeString(rr.code()) + ")");
                 if (rr.getString().size() < buffer.size)
@@ -1035,7 +1047,16 @@ public:
             return cached;
         }
 
-        //! EXT_mesh_gpu_instancing: a private geode whose geometries carry instance attributes.
+        //! Finds the splat descriptor before choosing either the mesh or the splat rendering path.
+        static const cgltf_extension* splatDescriptor(const cgltf_primitive& primitive)
+        {
+            for (cgltf_size i = 0; i < primitive.extensions_count; ++i)
+                if (std::strcmp(primitive.extensions[i].name, gltf::splatExtension) == 0)
+                    return &primitive.extensions[i];
+            return nullptr;
+        }
+
+        //! Builds GPU-instanced meshes or shares splat drawables under individually sorted placements.
         osg::ref_ptr<osg::Node> buildInstancedMesh(const cgltf_node& node)
         {
             osg::ref_ptr<osg::Vec3Array> positions, scales;
@@ -1056,6 +1077,34 @@ public:
             if (!positions.valid())
                 positions = new osg::Vec3Array(static_cast<unsigned>(count));
 
+            for (cgltf_size i = 0; i < node.mesh->primitives_count; ++i)
+            {
+                if (!splatDescriptor(node.mesh->primitives[i])) continue;
+                if ((rotations && rotations->size() != count) || (scales && scales->size() != count))
+                {
+                    error = "Inconsistent Gaussian splat instance attribute counts";
+                    return {};
+                }
+                // Sorting depends on the model-view of each placement, including its scale.
+                osg::ref_ptr<osg::Group> instances = new osg::Group();
+                auto shared = meshNode(*node.mesh);
+                for (std::size_t j = 0; j < count; ++j)
+                {
+                    osg::Matrixd matrix;
+                    if (scales) matrix.makeScale((*scales)[j]);
+                    if (rotations)
+                    {
+                        const auto& q = (*rotations)[j];
+                        matrix.postMultRotate(osg::Quat(q.x(), q.y(), q.z(), q.w()));
+                    }
+                    matrix.postMultTranslate((*positions)[j]);
+                    auto* placement = new osg::MatrixTransform(matrix);
+                    placement->addChild(shared);
+                    instances->addChild(placement);
+                }
+                return instances;
+            }
+
             osg::ref_ptr<osg::Geode> geode = new osg::Geode();
             geode->setName(node.mesh->name ? node.mesh->name : "");
             for (cgltf_size i = 0; i < node.mesh->primitives_count; ++i)
@@ -1073,6 +1122,13 @@ public:
 
         void buildPrimitive(const cgltf_primitive& primitive, bool instanced, osg::Geode* geode)
         {
+            if (const auto* ext = splatDescriptor(primitive))
+            {
+                if (auto splats = gltf::readGaussianSplats(*_data, primitive, ext->data, error))
+                    geode->addDrawable(splats.get());
+                return;
+            }
+
             const GLenum mode = primitiveMode(primitive.type);
             if (mode == GL_NONE)
             {

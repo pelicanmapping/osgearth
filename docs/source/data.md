@@ -154,3 +154,39 @@ Help us add useful sources of freely available data to this list. Always check o
 - [OpenStreetMap](http://openstreetmap.org/) - Worldwide, community-sources street and land use data (vectors and rasterized tiles)
 - [Natural Earth](http://www.naturalearthdata.com/) - Free vector and raster map data at various scales
 
+## Gaussian splats in glTF and 3D Tiles
+
+Open a standalone splat model with `osgearth_imgui model.gltf` or `osgearth_viewer model.glb`.
+The glTF plugin renders point primitives that declare `KHR_gaussian_splatting`. It reads
+the ellipse scale, rotation, opacity and spherical harmonics through degree 3. Other
+primitives in the same scene continue to use their glTF materials.
+
+A `ThreeDTiles` layer streams splat content through the same plugin. Run
+`osgearth_imgui tests/gaussian-splats.earth` to open the public demo at Esri's Redlands campus.
+The Viewpoints panel also offers Alcatraz Island (VCTO Labs), Boston (Bluesky International),
+and Notre-Dame in Mantes-la-Jolie (Esri France and SDIS 78).
+For a tileset in Cesium ion, use a `CesiumIon3DTiles` layer with its `asset_id` and set
+`OSGEARTH_CESIUMION_KEY`. SPZ-compressed content requires libspz at build time.
+The vcpkg manifest includes it.
+
+Open **Tools → Rendering → Gaussian splats** to change the footprint, opacity or maximum
+spherical harmonic degree while moving the camera. Degree 0 shows the diffuse component.
+For a tiled layer, the SSE control in **Tools → Layers** also controls refinement.
+
+Applications can set the following OSG uniforms with `osg::StateAttribute::OVERRIDE` on
+the camera, layer or model root. The settings also apply to subsequently loaded tiles.
+
+| Uniform | Type | Range | Default |
+| --- | --- | --- | --- |
+| `oe_splat_scale` | float | 0 to 2 | 1 |
+| `oe_splat_opacity` | float | 0 to 1 | 1 |
+| `oe_splat_maxDegree` | int | 0 to 3 | 3 |
+
+The renderer projects each ellipsoid to a three-sigma ellipse, depth-tests it against
+opaque geometry, and blends it back to front. It sorts splats by camera distance within
+each primitive and uses OSG's transparent drawable order between primitives. In continuous
+views, large primitives keep drawing their last completed order while a background worker
+sorts for the moving camera. When the camera stops, the order converges to that exact view.
+The first draw, on-demand views and primitives drawn at multiple placements in the same
+frame sort synchronously. Intersecting tiles or overlapping instances can show blending
+artifacts at their boundaries.

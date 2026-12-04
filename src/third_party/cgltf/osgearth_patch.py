@@ -478,6 +478,16 @@ for field, size in (("translation", 3), ("rotation", 4), ("scale", 3), ("matrix"
     rep("i = cgltf_parse_json_float_array(tokens, i + 1, json_chunk, out_node->%s, %d);" % (field, size),
         "i = cgltf_parse_json_double_array(tokens, i + 1, json_chunk, out_node->%s, %d);" % (field, size))
 
+# Sparse overrides have their own packed element size, independent of the base buffer view.
+rep("return index == needle ? value_data + offset * accessor->stride : NULL;",
+    "return index == needle ? value_data + offset * cgltf_calc_size(accessor->type, accessor->component_type) : NULL;")
+rep("\t\tfor (cgltf_size reader_index = 0; reader_index < sparse->count; "
+    "reader_index++, index_data += index_stride, reader_head += accessor->stride)",
+    """        // osgEarth: sparse values are tightly packed even when the base accessor is interleaved.
+        cgltf_size value_stride = cgltf_calc_size(accessor->type, accessor->component_type);
+        for (cgltf_size reader_index = 0; reader_index < sparse->count;
+             reader_index++, index_data += index_stride, reader_head += value_stride)""")
+
 open(DST, "w", encoding="utf-8", newline="").write(src)
 print("patched", DST, len(src))
 

@@ -1,0 +1,23 @@
+/* osgEarth
+ * Copyright 2026 Pelican Mapping
+ * MIT License
+ */
+#include <osg/Program>
+#include <osg/Shader>
+
+namespace gltf
+{
+    //! Builds the ellipse projection program once for all standalone and paged primitives.
+    osg::Program* gaussianSplatProgram()
+    {
+        static const osg::ref_ptr<osg::Program> program = [] {
+            osg::ref_ptr<osg::Program> p = new osg::Program();
+            p->setName("glTF Gaussian splats");
+            p->addShader(new osg::Shader(osg::Shader::VERTEX, @GaussianSplats.vert.glsl@));
+            p->addShader(new osg::Shader(osg::Shader::GEOMETRY, @GaussianSplats.geom.glsl@));
+            p->addShader(new osg::Shader(osg::Shader::FRAGMENT, @GaussianSplats.frag.glsl@));
+            return p;
+        }();
+        return program.get();
+    }
+}

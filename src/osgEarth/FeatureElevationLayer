@@ -6,9 +6,14 @@
 #define OSGEARTH_FEATURE_ELEVATION_LAYER 1
 
 #include <osgEarth/Common>
+#include <osgEarth/Expression>
 #include <osgEarth/FeatureSource>
+#include <osgEarth/FilterContext>
 #include <osgEarth/ElevationLayer>
+#include <osgEarth/ElevationPool>
+#include <osgEarth/MapCallback>
 #include <osgEarth/LayerReference>
+#include <mutex>
 
 namespace osgEarth
 {
@@ -18,6 +23,8 @@ namespace osgEarth
      * minus sign (e.g., "-egm96") inverts the datum correction. When omitted, heights
      * retain their legacy interpretation. Geographic maps preserve a flat tangent
      * plane anchored at each polygon center, with offset applied to the resulting heights.
+     * buffer_width is a per-feature distance expression (e.g., "60m" or "[WIDTH]").
+     * Unitless values are meters. The default of zero preserves the original boundary.
      */
     class OSGEARTH_EXPORT FeatureElevationLayer : public ElevationLayer
     {
@@ -27,6 +34,7 @@ namespace osgEarth
             META_LayerOptions(osgEarth, Options, ElevationLayer::Options);
             OE_OPTION(std::string, attr);
             OE_OPTION(double, offset);
+            OE_OPTION(Expression<Distance>, bufferWidth, Distance(0.0, Units::METERS));
             OE_OPTION_LAYER(FeatureSource, featureSource);
             virtual Config getConfig() const;
         private:
@@ -37,6 +45,9 @@ namespace osgEarth
         META_Layer(osgEarth, FeatureElevationLayer, Options, ElevationLayer, FeatureElevation);
 
     public: // ElevationLayer
+
+        //! Apply new I/O options and refresh the cache settings for generated heightfields.
+        void setReadOptions(const osgDB::Options* readOptions) override;
 
         // opens the layer and returns the status
         virtual Status openImplementation();
@@ -61,8 +72,38 @@ namespace osgEarth
         virtual ~FeatureElevationLayer();
 
         GeoExtent _extent;
+        Util::FilterContext _widthContext;
+        double _maxBufferWidth = 0.0;
 
         bool intersects(const TileKey&) const;
+
+    private:
+        struct TerrainSampler : MapCallback
+        {
+            // Subscribe while attached to a map and release the old selection when detached.
+            void setMap(const Map* next);
+
+            // Discard retained lower layers when the elevation stack changes.
+            void onMapModelChanged(const MapModelChange& change) override;
+
+            // Sample exterior XY in map coordinates into Z in the owner's vertical datum.
+            // Returns false when no lower terrain was sampled. May run concurrently for different tiles.
+            bool sample(const FeatureElevationLayer* owner, std::vector<osg::Vec3d>& points,
+                const Distance& resolution, ProgressCallback* progress);
+
+        private:
+            std::mutex _mutex;
+            osg::observer_ptr<const Map> _map;
+            std::shared_ptr<ElevationPool::WorkingSet> _workingSet;
+            int _mapRevision = -1;
+        };
+        osg::ref_ptr<TerrainSampler> _terrainSampler;
+
+        //! Detach terrain-dependent heightfields from layer caches after base-class cache setup.
+        void configureBlendCache();
+
+        //! Resolve one feature's exterior width in meters. An invalid attribute disables its margin.
+        double widthForFeature(Feature* feature) const;
     };
 } // namespace osgEarth
 

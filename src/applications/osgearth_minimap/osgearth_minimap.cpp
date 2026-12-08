@@ -28,7 +28,7 @@ MapNode* makeMiniMapNode( )
 
     // add a semi-transparent XYZ layer:
     XYZImageLayer* osm = new XYZImageLayer();
-    osm->setURL("http://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png");
+    osm->setURL("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
     osm->setProfile(Profile::create(Profile::SPHERICAL_MERCATOR));
     map->addLayer(osm);
 

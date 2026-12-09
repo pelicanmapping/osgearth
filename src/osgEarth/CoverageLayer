@@ -13,6 +13,7 @@
 #include <osgEarth/Progress>
 #include <osgEarth/Coverage>
 #include <osgEarth/Cache>
+#include <unordered_map>
 
 namespace osgEarth
 {
@@ -390,7 +391,6 @@ namespace osgEarth
                 // Time to composite.
                 // make a new coverage with the same dimensions as our
                 // highest priority input:
-                T value;
                 osg::Matrix scalebias;
                 unsigned width = inputs.front().s();
                 unsigned height = inputs.front().t();
@@ -398,7 +398,7 @@ namespace osgEarth
                 typename Coverage<T>::Ptr composite = Coverage<T>::create();
                 composite->allocate(width, height);
 
-                for(int i=0; i<inputs.size(); ++i)
+                for (std::size_t i = 0; i < inputs.size(); ++i)
                 {
                     auto& input = inputs[i];
 
@@ -407,18 +407,49 @@ namespace osgEarth
                     double bias_s = scalebias(3, 0) * width;
                     double bias_t = scalebias(3, 1) * height;
 
+                    // Map input palette pointers (<= 256 unique slots) directly to composite palette indices,
+                    // avoiding per-pixel T copies and std::map lookups.
+                    std::unordered_map<const T*, int> paletteRemap;
+                    const T* lastPtr = nullptr;
+                    int lastK = -1;
+
                     for (unsigned t = 0u; t < height; ++t)
                     {
                         unsigned input_t = (unsigned)((double)t * scale + bias_t);
                         for (unsigned s = 0u; s < width; ++s)
                         {
-                            unsigned input_s = (unsigned)((double)s * scale + bias_s);
-
-                            if (i == 0 || composite->hasDataAt(s, t) == false) // nodata, OK to overwrite:
+                            if (i == 0 || !composite->hasDataAt(s, t)) // nodata, OK to overwrite:
                             {
-                                if (input.read(value, input_s, input_t)) // true if has data
+                                unsigned input_s = (unsigned)((double)s * scale + bias_s);
+                                if (const T* valuePtr = input.read(input_s, input_t)) // non-null if has data
                                 {
-                                    composite->write(value, s, t);
+                                    int k = -1;
+                                    if (valuePtr == lastPtr)
+                                    {
+                                        k = lastK;
+                                    }
+                                    else
+                                    {
+                                        auto it = paletteRemap.find(valuePtr);
+                                        if (it != paletteRemap.end())
+                                        {
+                                            k = it->second;
+                                        }
+                                        else
+                                        {
+                                            k = composite->write(*valuePtr, s, t, -1);
+                                            if (k > 0)
+                                            {
+                                                paletteRemap.emplace(valuePtr, k);
+                                                lastPtr = valuePtr;
+                                                lastK = k;
+                                            }
+                                            continue;
+                                        }
+                                        lastPtr = valuePtr;
+                                        lastK = k;
+                                    }
+                                    composite->write(*valuePtr, s, t, k);
                                 }
                             }
                         }

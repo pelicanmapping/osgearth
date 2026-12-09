@@ -27,14 +27,14 @@ namespace osgEarth
      * Assets are keyed by their resolved filename, reader option string, and
      * content-affecting callback, alias, and authentication identities.
      * By default the registry keeps weak entries, so an asset is released
-     * automatically when its last ExternalNode goes away. setKeepLoaded(true)
+     * automatically when its last reference goes away. setKeepLoaded(true)
      * retains loaded assets even after their last reference goes away.
      * Loading the same filename more
      * than once therefore shares one scene graph and its GPU resources.
-     * Caller URIResultCache objects are bypassed so unload releases the graph
-     * and reload always reaches the underlying source.
-     * Methods that load, reload, or unload mutate live scene graphs and must
-     * run on the update thread or while traversal is idle.
+     * An asset is read once and never changes while it is loaded: there is no
+     * reload. To pick up an edited file, restart the application.
+     * Caller URIResultCache objects are bypassed, so releasing an asset
+     * really frees its graph.
      */
     class OSGEARTH_EXPORT ExternalAssetManager
     {
@@ -55,7 +55,6 @@ namespace osgEarth
             std::string lastError;
             bool loaded = false;
             bool dependencyStatsAvailable = false;
-            std::uint64_t revision = 0u;
             std::uint64_t referenceCount = 0u;
             std::uint64_t ordinaryReferenceCount = 0u;
             std::uint64_t instancedBatchCount = 0u;
@@ -78,8 +77,7 @@ namespace osgEarth
         /** Retain successfully loaded assets, including their shared instancing
          *  templates, after their last scene reference goes away. Enabling also
          *  retains assets that are already loaded; disabling releases retained
-         *  assets that no longer have consumers. Explicit unload calls still
-         *  release the payload. Thread-safe; does not wait for file loads.
+         *  assets that no longer have consumers. Thread-safe; does not wait for file loads.
          *  Defaults to false, or true if OSGEARTH_EXTERNAL_ASSETS_KEEP_LOADED=1
          *  is set before the manager is first accessed. */
         void setKeepLoaded(bool value);
@@ -89,28 +87,6 @@ namespace osgEarth
          *  wait for an in-progress file load; dependency counts are marked
          *  unavailable for that snapshot instead. */
         void getAssets(AssetInfoList& output) const;
-
-        /** Reload every live variant of a filename. Returns the number loaded.
-         *  Options provide context for resolving a relative filename. Call
-         *  from the update thread or while scene traversal is idle. */
-        unsigned reload(
-            const std::string& filename,
-            const osgDB::Options* options = nullptr);
-
-        /** Unload every live variant of a filename. Returns the number found.
-         *  Options provide context for resolving a relative filename. Call
-         *  from the update thread or while scene traversal is idle. */
-        unsigned unload(
-            const std::string& filename,
-            const osgDB::Options* options = nullptr);
-
-        /** Reload all referenced or retained assets. Returns the number loaded.
-         *  Call from the update thread or while scene traversal is idle. */
-        unsigned reloadAll();
-
-        /** Unload all referenced or retained assets without removing scene references.
-         *  Call from the update thread or while scene traversal is idle. */
-        void unloadAll();
 
         //! Number of assets referenced by ExternalNode objects or retained.
         unsigned getNumAssets() const;
@@ -132,8 +108,11 @@ namespace osgEarth
             const osgDB::Options* options,
             std::string& error);
 
-        bool load(ExternalAsset* asset, bool forceReload);
-        bool unload(ExternalAsset* asset);
+        //! Reads the asset's file unless its graph is already loaded, and gives the graph to every
+        //! node that references the asset. A failed read leaves the asset empty with its error set;
+        //! the next node that asks for it tries again. Loads are serialized. Returns whether the
+        //! asset has a graph afterwards.
+        bool load(ExternalAsset* asset);
 
         friend class ExternalNode;
     };
@@ -176,31 +155,25 @@ namespace osgEarth
 
         const std::string& getFileName() const { return _filename; }
 
-        //! Reader option string retained for reload and OSGB serialization.
+        //! Reader option string retained for OSGB serialization.
         const std::string& getReadOptionsString() const { return _readOptionsString; }
 
-        /** Load an asset that was explicitly unloaded. Call from the update
-         *  thread or while scene traversal is idle. */
-        bool load();
-
-        //! Replace the shared scene graph for all references to this asset.
-        //! Call from the update thread or while scene traversal is idle.
-        bool reload();
-
-        //! Release the shared graph while retaining its filename.
-        //! Call from the update thread or while scene traversal is idle.
-        void unload();
-
-        //! Whether the manager currently holds a canonical payload.
+        //! Whether the manager holds a canonical payload. False only if the file failed to load.
         bool isLoaded() const;
 
         /** Thread-safe snapshot of the canonical shared payload. An explicit
-         *  optimizer pass that duplicates shared subgraphs may temporarily
-         *  place a clone in this wrapper until the next load/reload/unload. */
+         *  optimizer pass that duplicates shared subgraphs may place a clone
+         *  in this wrapper; this still returns the canonical graph. */
         osg::ref_ptr<osg::Node> getExternalNode() const;
 
         //! Last load failure, or an empty string after a successful load.
         std::string getLastError() const;
+
+        //! An opaque reference to this node's shared asset. The asset, and so its canonical graph,
+        //! stays loaded while anyone holds the reference, even after every ExternalNode that used it
+        //! is gone. For an owner that copies what it needs out of the graph and then drops the node.
+        //! Null if no filename is set. Callable wherever getExternalNode() is.
+        osg::ref_ptr<osg::Referenced> getAssetReference() const;
 
     protected:
         ~ExternalNode() override;
@@ -209,17 +182,17 @@ namespace osgEarth
         void attach(ExternalAsset* asset);
         void detach();
         void ensureSlot();
-        void getAssetSnapshot(
-            osg::ref_ptr<osg::Node>& node,
-            std::uint64_t& revision) const;
-        bool getInstancingTemplate(
-            std::uint64_t revision,
+        //! Reads the asset's shared hardware-instancing template. ready is false until some
+        //! node has installed one, or if this node has no asset.
+        void getInstancingTemplate(
             bool& ready,
             osg::ref_ptr<osg::Node>& node,
             unsigned& geometryCount,
             std::string& error) const;
-        bool installInstancingTemplate(
-            std::uint64_t revision,
+        //! Offers a template for the asset. The first offer wins, so nodes racing on different
+        //! threads all end up sharing one; the outputs report the template that is installed.
+        //! The node must have an asset, which it does whenever getExternalNode() returns a graph.
+        void installInstancingTemplate(
             osg::Node* candidate,
             unsigned candidateGeometryCount,
             const std::string& candidateError,

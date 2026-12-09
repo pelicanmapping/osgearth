@@ -84,7 +84,7 @@ Config::fromURI(const URI& uri)
             if (key() == "Document" && children().size() > 0)
             {
                 Config temp = std::move(children().front());
-                *this = temp;
+                *this = std::move(temp);
             }               
         }
         else
@@ -218,56 +218,55 @@ namespace
             {
                 if ( nicer )
                 {
-                    std::map< std::string, std::vector<Config> > sets; // sorted
+                    std::map< std::string, std::vector<const Config*> > sets; // sorted
 
-                    // sort into bins by name:
-                    for(auto& child : conf.children())
+                    // sort into bins by name without deep-copying child Config trees:
+                    for(const auto& child : conf.children())
                     {
-                        sets[child.key()].push_back(child);
+                        sets[child.key()].push_back(&child);
                     }
 
                     if (sets.size() == 1 && sets.begin()->second.size() > 1)
                     {
                         // if there's only one set, and it has more than one member, it's a JSON array.
-                        auto& only_set = *sets.begin();
-                        auto& members = only_set.second;
+                        const auto& only_set = *sets.begin();
+                        const auto& members = only_set.second;
                         Json::Value array_value(Json::arrayValue);
-                        for (auto& member : members)
+                        for (const Config* member : members)
                         {
-                            array_value.append(conf2json(member, nicer, depth + 1));
+                            array_value.append(conf2json(*member, nicer, depth + 1));
                         }
-                        value = array_value;
+                        value = std::move(array_value);
                     }
 
                     else
                     {
-                        for (auto i : sets)
+                        for (const auto& entry : sets)
                         {
-                            if (i.second.size() == 1)
+                            if (entry.second.size() == 1)
                             {
-                                auto& c = i.second[0];
+                                const Config& c = *entry.second[0];
                                 if (c.isSimple())
                                 {
                                     if (c.isNumber())
-                                        value[i.first] = c.valueAs<double>(0.0);
+                                        value[entry.first] = c.valueAs<double>(0.0);
                                     else
-                                        value[i.first] = c.value();
+                                        value[entry.first] = c.value();
                                 }
                                 else
                                 {
-                                    value[i.first] = conf2json(c, nicer, depth + 1);
+                                    value[entry.first] = conf2json(c, nicer, depth + 1);
                                 }
                             }
                             else
                             {
-                                std::string array_key = Stringify() << i.first << "__array__";
+                                std::string array_key = entry.first + "__array__";
                                 Json::Value array_value(Json::arrayValue);
-                                for (std::vector<Config>::iterator j = i.second.begin(); j != i.second.end(); ++j)
+                                for (const Config* member : entry.second)
                                 {
-                                    array_value.append(conf2json(*j, nicer, depth + 1));
+                                    array_value.append(conf2json(*member, nicer, depth + 1));
                                 }
-                                value[array_key] = array_value;
-                                //value = array_value;
+                                value[array_key] = std::move(array_value);
                             }
                         }
                     }
@@ -287,7 +286,7 @@ namespace
 
                     if ( !children.empty() )
                     {
-                        value["$children"] = children;
+                        value["$children"] = std::move(children);
                     }
                 }
             }
@@ -296,8 +295,8 @@ namespace
             if ( depth == 0 )
             {
                 Json::Value root;
-                root[conf.key()] = value;
-                value = root;
+                root[conf.key()] = std::move(value);
+                value = std::move(root);
             }
         }
 
@@ -325,7 +324,7 @@ namespace
                     {
                         Config element( *i );
                         json2conf( value, element, depth+1 );
-                        conf.add( element );
+                        conf.add( std::move(element) );
                     }
                 }
                 else if ( value.isArray() )
@@ -342,7 +341,7 @@ namespace
                         {
                             Config child;
                             json2conf( *j, child, depth+1 );
-                            conf.add( key, child );
+                            conf.add( key, std::move(child) );
                         }
                     }
                     else if ( endsWith(*i, "_$set") ) // backwards compatibility
@@ -352,14 +351,14 @@ namespace
                         {
                             Config child;
                             json2conf( *j, child, depth+1 );
-                            conf.add( key, child );
+                            conf.add( key, std::move(child) );
                         }
                     }
                     else
                     {
                         Config element( *i );
                         json2conf( value, element, depth+1 );
-                        conf.add( element );
+                        conf.add( std::move(element) );
                     }
                 }
                 else if ( (*i) == "$key" )
@@ -397,7 +396,7 @@ namespace
                 json2conf( *j, child, depth+1 );
                 if ( !child.empty() )
                 {
-                    conf.add(child);
+                    conf.add(std::move(child));
                 }
             }
         }

@@ -10,6 +10,55 @@ using namespace osgEarth::Util;
 
 #define LC "[ECEF] "
 
+namespace
+{
+    //! Transforms `input` vertices from `inputSRS` into `outputSRS`'s geocentric space and localizes via `world2local`.
+    bool transformAndLocalizePoints(
+        const std::vector<osg::Vec3d>& input,
+        const SpatialReference*        inputSRS,
+        osg::Vec3Array*                output,
+        const SpatialReference*        outputSRS,
+        const osg::Matrixd&            world2local)
+    {
+        if (input.empty())
+            return true;
+
+        const SpatialReference* geocentricSRS = outputSRS->getGeocentricSRS();
+        if (!geocentricSRS || !inputSRS->valid())
+            return false;
+
+        output->reserve(output->size() + input.size());
+
+        if (inputSRS->isEquivalentTo(geocentricSRS))
+        {
+            for (const auto& geoc : input)
+                output->push_back(geoc * world2local);
+            return true;
+        }
+
+        const SpatialReference* outputGeoSRS = geocentricSRS->getGeodeticSRS();
+        if (!inputSRS->isUserDefined() &&
+            outputGeoSRS &&
+            inputSRS->isEquivalentTo(outputGeoSRS))
+        {
+            const Ellipsoid& ellipsoid = outputGeoSRS->getEllipsoid();
+            for (const auto& geo : input)
+                output->push_back(ellipsoid.geodeticToGeocentric(geo) * world2local);
+            return true;
+        }
+
+        // Batch-transform all points in one SpatialReference::transform call instead of per-point calls.
+        std::vector<osg::Vec3d> batch(input);
+        if (!inputSRS->transform(batch, geocentricSRS))
+            return false;
+
+        for (const auto& geoc : batch)
+            output->push_back(geoc * world2local);
+
+        return true;
+    }
+}
+
 bool
 ECEF::transformAndLocalize(const osg::Vec3d&       input,
                            const SpatialReference* inputSRS,
@@ -37,17 +86,7 @@ ECEF::transformAndLocalize(const std::vector<osg::Vec3d>& input,
     if (inputSRS==NULL || outputSRS==NULL)
         return false;
 
-    const SpatialReference* geocentricSRS = outputSRS->getGeocentricSRS();
-    output->reserve( output->size() + input.size() );
-
-    for( std::vector<osg::Vec3d>::const_iterator i = input.begin(); i != input.end(); ++i )
-    {
-        osg::Vec3d geoc;
-        inputSRS->transform( *i, geocentricSRS, geoc );
-        output->push_back( geoc * world2local );
-    }
-
-    return true;
+    return transformAndLocalizePoints(input, inputSRS, output, outputSRS, world2local);
 }
 
 
@@ -62,15 +101,8 @@ ECEF::transformAndLocalize(const std::vector<osg::Vec3d>& input,
     if (inputSRS==NULL || outputSRS==NULL)
         return false;
 
-    const SpatialReference* ecefSRS = outputSRS->getGeocentricSRS();
-    out_verts->reserve( out_verts->size() + input.size() );
-    
-    for( std::vector<osg::Vec3d>::const_iterator i = input.begin(); i != input.end(); ++i )
-    {
-        osg::Vec3d ecef;
-        inputSRS->transform( *i, ecefSRS, ecef );
-        out_verts->push_back( ecef * world2local );
-    }
+    if (!transformAndLocalizePoints(input, inputSRS, out_verts, outputSRS, world2local))
+        return false;
 
     if ( out_normals )
     {

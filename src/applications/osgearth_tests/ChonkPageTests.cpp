@@ -478,48 +478,33 @@ TEST_CASE("Chonk scene conversion keeps singleton meshes alongside instances", "
     REQUIRE(counts.placements == 2);
 }
 
-// Reloads can turn a singleton into a batch and back. Keeping the external
-// wrapper observed must not allocate page drawables while only one draw exists.
-TEST_CASE("Chonk singleton bypass reevaluates ordinary asset reloads", "[chonk][chonk-pages]")
+// The singleton policy counts the draws inside an ordinary external asset. One draw comes back
+// unchanged, with no page drawables allocated; two draws in one asset are packed.
+TEST_CASE("Chonk singleton bypass counts draws inside ordinary external assets", "[chonk][chonk-pages]")
 {
-    ChonkTest::AssetFile file;
-    REQUIRE(file.write(ChonkTest::mesh()));
-    osg::ref_ptr<ExternalNode> external = new ExternalNode(file.path);
     osg::ref_ptr<TextureArena> arena = new TextureArena();
     auto factory = std::make_shared<ChonkFactory>(arena);
-    auto result = ChonkFactory::convertScene(external, factory);
+
+    ChonkTest::AssetFile singletonFile;
+    REQUIRE(singletonFile.write(ChonkTest::mesh()));
+    osg::ref_ptr<ExternalNode> singleton = new ExternalNode(singletonFile.path);
+    auto unchanged = ChonkFactory::convertScene(singleton, factory);
+    REQUIRE(unchanged == singleton);
     ChonkTest::DrawCounts initial;
-    result->accept(initial);
+    unchanged->accept(initial);
     REQUIRE(initial.ordinary == 1);
     REQUIRE(initial.chonks == 0);
+
     ChonkTest::UniqueScene multiple(2, 1);
-    REQUIRE(file.write(multiple.root));
-    REQUIRE(ExternalAssetManager::instance().reload(file.path) == 1);
-    ChonkTest::update(result);
+    ChonkTest::AssetFile multipleFile;
+    REQUIRE(multipleFile.write(multiple.root));
+    osg::ref_ptr<ExternalNode> batch = new ExternalNode(multipleFile.path);
+    auto result = ChonkFactory::convertScene(batch, factory);
     ChonkTest::DrawCounts packed;
     result->accept(packed);
     REQUIRE(packed.ordinary == 0);
     REQUIRE(packed.chonks == 1);
     REQUIRE(packed.placements == 2);
-    REQUIRE(file.write(ChonkTest::mesh()));
-    REQUIRE(ExternalAssetManager::instance().reload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::DrawCounts singleton;
-    result->accept(singleton);
-    REQUIRE(singleton.ordinary == 1);
-    REQUIRE(singleton.chonks == 0);
-    REQUIRE(ExternalAssetManager::instance().unload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::DrawCounts empty;
-    result->accept(empty);
-    REQUIRE(empty.ordinary == 0);
-    REQUIRE(empty.chonks == 0);
-    REQUIRE(ExternalAssetManager::instance().reload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::DrawCounts reloaded;
-    result->accept(reloaded);
-    REQUIRE(reloaded.ordinary == 1);
-    REQUIRE(reloaded.chonks == 0);
 }
 
 // Strict eligibility keeps blended and custom-uniform meshes on their original draw path.
@@ -563,9 +548,9 @@ TEST_CASE("Chonk scene conversion packs ordinary PBR geometry according to the e
         REQUIRE(hits(result, transform.getTrans().x(), transform.getTrans().y()));
 }
 
-// Keep manager-owned ordinary references reloadable after their payloads move
-// into pages. Existing external instance batches must still share the drawable.
-TEST_CASE("Chonk scene pages follow ordinary external reloads alongside instances", "[chonk][chonk-pages]")
+// Ordinary external payloads move into pages and share the drawable with external instance
+// batches. The converted scene keeps the asset loaded after both source wrappers are gone.
+TEST_CASE("Chonk scene pages pack ordinary external assets alongside instances", "[chonk][chonk-pages]")
 {
     ChonkTest::AssetFile file;
     REQUIRE(file.write(ChonkTest::mesh()));
@@ -582,17 +567,16 @@ TEST_CASE("Chonk scene pages follow ordinary external reloads alongside instance
     REQUIRE(counts.ordinary == 0);
     REQUIRE(counts.chonks == 1);
     REQUIRE(counts.placements == 6);
-    REQUIRE(ExternalAssetManager::instance().unload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::DrawCounts unloaded;
-    result->accept(unloaded);
-    REQUIRE(unloaded.placements == 3);
-    REQUIRE(ExternalAssetManager::instance().reload(file.path) == 1);
-    ChonkTest::update(result);
-    ChonkTest::DrawCounts reloaded;
-    result->accept(reloaded);
-    REQUIRE(reloaded.placements == 6);
-    REQUIRE(reloaded.ordinary == 0);
+
+    const unsigned loaded = ExternalAssetManager::instance().getNumLoadedAssets();
+    scene.root->removeChild(external);
+    scene.root->removeChild(instanced);
+    external = nullptr;
+    instanced = nullptr;
+    REQUIRE(ExternalAssetManager::instance().getNumLoadedAssets() == loaded);
+    ChonkTest::DrawCounts afterward;
+    result->accept(afterward);
+    REQUIRE(afterward.placements == 6);
 }
 
 // Run material/raster verification in a fresh context, like the page workers.

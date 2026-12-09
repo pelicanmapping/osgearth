@@ -144,4 +144,11 @@ namespace osgEarth {
     extern OSGEARTH_EXPORT std::string evaluateExpression(
         const std::string& expression,
         Util::ScriptEngine* engine);
+
+    namespace Util
+    {
+        // Expose evaluateExpression in ScriptEngine's namespace so that argument-dependent lookup
+        // finds it from Expression<T>::eval() regardless of header include order (strict two-phase lookup).
+        using osgEarth::evaluateExpression;
+    }
 }

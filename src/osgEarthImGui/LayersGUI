@@ -386,7 +386,7 @@ namespace osgEarth
             }
 
             bool visible = false;
-            char url[128] = "http://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png";
+            char url[128] = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
             char name[64] = "New Layer";
             bool isElevation = false;
         };
@@ -1453,7 +1453,7 @@ namespace osgEarth
                     {
                         XYZImageLayer* osm = new XYZImageLayer();
                         osm->setName("OpenStreetMap");
-                        osm->setURL("https://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png");
+                        osm->setURL("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
                         osm->setProfile(osgEarth::Profile::create(osgEarth::Profile::SPHERICAL_MERCATOR));
                         osm->setAttribution("&#169;OpenStreetMap contributors");
                         _mapNode->getMap()->addLayer(osm);

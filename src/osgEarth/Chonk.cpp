@@ -769,6 +769,64 @@ Chonk::getOrCreateCommands(osg::State& state) const
     return gs.commands;
 }
 
+namespace
+{
+    // Copies positions and triangle indices into a plain geometry that OSG can intersect, and
+    // builds its KdTree. `indices` are relative to `vertices`. The mesh is never drawn.
+    osg::ref_ptr<osg::Geometry> makeProxyMesh(const std::string& name,
+        const Chonk::VertexGPU* vertices, std::size_t vertexCount,
+        const Chonk::element_t* indices, std::size_t indexCount)
+    {
+        osg::ref_ptr<osg::Vec3Array> positions = new osg::Vec3Array();
+        positions->reserve(vertexCount);
+        for (std::size_t i = 0; i < vertexCount; ++i)
+            positions->push_back(vertices[i].position);
+
+        osg::ref_ptr<osg::Geometry> mesh = new osg::Geometry();
+        mesh->setName(name);
+        mesh->setUseDisplayList(false);
+        mesh->setUseVertexBufferObjects(false); // never drawn, so it must not claim buffer objects
+        mesh->setVertexArray(positions);
+        if (vertexCount <= 65536u)
+        {
+            // half the index memory for the common small mesh
+            osg::ref_ptr<osg::DrawElementsUShort> elements = new osg::DrawElementsUShort(GL_TRIANGLES);
+            elements->reserve(indexCount);
+            for (std::size_t i = 0; i < indexCount; ++i)
+                elements->push_back(GLushort(indices[i]));
+            mesh->addPrimitiveSet(elements);
+        }
+        else
+        {
+            mesh->addPrimitiveSet(new osg::DrawElementsUInt(GL_TRIANGLES, unsigned(indexCount), indices));
+        }
+
+        // An intersector reads the bounds and the KdTree. Make both here, before any other
+        // thread can see the mesh.
+        mesh->getBoundingBox();
+        Util::InstancedGeometryProxy::buildKdTree(*mesh);
+        return mesh;
+    }
+}
+
+osg::Geometry*
+Chonk::getOrCreateProxyMesh() const
+{
+    // A chonk is shared by many drawables. Whichever places it first makes the mesh.
+    std::call_once(_proxyMeshOnce, [this]()
+    {
+        if (!_vbo_store.empty() && !_ebo_store.empty())
+            _proxyMesh = makeProxyMesh(_name, _vbo_store.data(), _vbo_store.size(), _ebo_store.data(), _ebo_store.size());
+    });
+    return _proxyMesh.get();
+}
+
+osg::Geometry*
+ChonkGeometryPage::getProxyMesh(MeshId id) const
+{
+    return id < _proxyMeshes.size() ? _proxyMeshes[id].get() : nullptr;
+}
+
 const osg::BoundingBoxf&
 Chonk::getBound()
 {
@@ -1108,22 +1166,15 @@ namespace
     // not use this policy. No geometry/material encoding or GL work occurs here.
     struct SceneBatchingCheck : osg::NodeVisitor
     {
-        struct Dependency {
-            osg::ref_ptr<ExternalNode> node;
-            osg::ref_ptr<osg::Node> payload;
-        };
         unsigned draws = 0;
         bool instanced = false;
-        std::vector<Dependency> dependencies;
 
-        // Include masked branches conservatively; stop counting once batching
-        // may help. Retain snapshots only when a singleton needs reload tracking.
+        // Include masked branches conservatively; stop counting once batching may help.
         SceneBatchingCheck() : osg::NodeVisitor(TRAVERSE_ALL_CHILDREN) { setNodeMaskOverride(~0u); }
         // Existing instance batches keep their conversion policy, including a
         // single prototype used by many placements and an adjacent unique mesh.
         bool canBatch() const { return instanced || draws > 1; }
         // Count external payloads without flattening or modifying their wrappers.
-        // Empty/singleton ordinary assets remain observable for later reloads.
         void apply(osg::Node& node) override
         {
             if (canBatch()) return;
@@ -1131,9 +1182,7 @@ namespace
                 instanced = true;
             else if (auto* external = dynamic_cast<ExternalNode*>(&node))
             {
-                auto payload = external->getExternalNode();
-                dependencies.push_back({external, payload});
-                if (payload) payload->accept(*this);
+                if (auto payload = external->getExternalNode()) payload->accept(*this);
             }
             else traverse(node);
         }
@@ -1145,7 +1194,7 @@ namespace
     };
 
     // Accumulate a cell's unique meshes in capped pages, retaining original
-    // geometry on individual append failures. Used only during rebuild/update.
+    // geometry on individual append failures. Used only during conversion.
     struct ScenePages
     {
         ChonkFactory& factory;
@@ -1185,32 +1234,28 @@ namespace
         }
     };
 
-    // The containing cell owns the source wrappers, so manager-wide reloads
-    // and unloads still reach this consumer. Only rendering children change.
+    // A converted cell. Chonk drawables draw the source graph's compatible content, and whatever
+    // could not be converted stays on its original path as a child. The conversion runs once, in the
+    // constructor. The source graph is only read and is not kept, so the cell does not follow later
+    // edits to it or to its external assets.
     class ExternalChonkGroup : public osg::Group
     {
     public:
-        // Own the borrowed graph/factory until all converted geometry is retired.
+        // Converts the source graph. Shares the factory until all converted geometry is retired.
         ExternalChonkGroup(osg::Node* source, std::shared_ptr<ChonkFactory> factory, bool packUnique = false,
             int renderBin = 3, int twoSidedRenderBin = 4) :
-            _source(source), _factory(std::move(factory)), _packUnique(packUnique),
+            _factory(std::move(factory)), _packUnique(packUnique),
             _renderBin(renderBin), _twoSidedRenderBin(twoSidedRenderBin)
         {
             setName(source->getName() + " Chonk geometry");
-            setUpdateCallback(new LambdaCallback<>([this](osg::NodeVisitor&)
-                { refresh(); return true; }));
-            rebuild();
+            build(source);
         }
 
     private:
-        struct Dependency {
-            osg::ref_ptr<InstancedExternalNode> node;
-            std::uint64_t revision;
-        };
-        osg::ref_ptr<osg::Node> _source;
         std::shared_ptr<ChonkFactory> _factory;
-        std::vector<Dependency> _dependencies;
-        std::vector<SceneBatchingCheck::Dependency> _ordinaryDependencies;
+        // Keeps each converted external asset loaded. The nodes that referenced it go away with the
+        // source graph, and the factory finds an asset's Chonk again only while the asset is alive.
+        std::vector<osg::ref_ptr<osg::Referenced>> _assets;
         bool _packUnique;
         const int _renderBin, _twoSidedRenderBin;
 
@@ -1233,7 +1278,6 @@ namespace
             if (auto* external = dynamic_cast<InstancedExternalNode*>(node))
             {
                 auto payload = external->getExternalNode();
-                _dependencies.push_back({external, external->getRenderRevision()});
                 if (!payload || !external->isUsingHardwareInstancing() || node->getNodeMask() != ~0u)
                     return node;
                 for (const auto& matrix : external->getMatrices())
@@ -1248,6 +1292,7 @@ namespace
                 if (!chonk) return node;
                 for (const auto& matrix : external->getMatrices())
                     drawable->add(chonk, osg::Matrixf(osg::Matrixd(matrix) * parent));
+                _assets.push_back(external->getAssetReference());
                 return nullptr;
             }
 
@@ -1282,8 +1327,8 @@ namespace
                 if (auto* external = dynamic_cast<ExternalNode*>(node))
                 {
                     auto payload = external->getExternalNode();
-                    _ordinaryDependencies.push_back({external, payload});
                     if (!payload) return node;
+                    _assets.push_back(external->getAssetReference());
                     auto residual = convert(payload, parent, drawable, effective, oneSided, twoSided);
                     if (!residual) return nullptr;
                     osg::ref_ptr<osg::Group> copy = new osg::Group(*external, osg::CopyOp::SHALLOW_COPY);
@@ -1323,27 +1368,11 @@ namespace
             return copy->getNumChildren() ? copy.get() : nullptr;
         }
 
-        // Rebuild after load/reload, publishing only complete pages and retaining
-        // fallback branches. Cull modes use separate ordinary OSG state groups.
-        void rebuild()
+        // Converts the source graph into this group's children, publishing only complete pages and
+        // retaining fallback branches. Cull modes use separate ordinary OSG state groups. If a page
+        // cannot be published, the whole source graph becomes the only child and draws as it was.
+        void build(osg::Node* source)
         {
-            _dependencies.clear();
-            _ordinaryDependencies.clear();
-            if (_packUnique)
-            {
-                SceneBatchingCheck check;
-                _source->accept(check);
-                if (!check.canBatch())
-                {
-                    // Keep the original graph/state and allocate no Chonk pages.
-                    // A reload may turn this singleton into a useful batch, so
-                    // retain its external wrappers and reconsider on update.
-                    _ordinaryDependencies = std::move(check.dependencies);
-                    removeChildren(0, getNumChildren());
-                    addChild(_source);
-                    return;
-                }
-            }
             osg::ref_ptr<ChonkDrawable> drawable = new ChonkDrawable(_renderBin);
             drawable->setName(getName());
             osg::ref_ptr<ChonkDrawable> doubleSided;
@@ -1357,7 +1386,7 @@ namespace
                 frontPages.reset(new ScenePages(*_factory, drawable));
                 bothPages.reset(new ScenePages(*_factory, doubleSided));
             }
-            auto residual = convert(_source.get(), osg::Matrixd(), drawable.get(), nullptr,
+            auto residual = convert(source, osg::Matrixd(), drawable.get(), nullptr,
                 frontPages.get(), bothPages.get());
             if (_packUnique)
             {
@@ -1366,16 +1395,24 @@ namespace
             }
             if (_packUnique && (!frontPages->valid || !bothPages->valid))
             {
-                removeChildren(0, getNumChildren());
-                addChild(_source);
+                // The source graph holds its own asset references.
+                _assets.clear();
+                addChild(source);
                 return;
             }
+            // Many batches in one cell reference the same asset; one reference each is enough.
+            std::sort(_assets.begin(), _assets.end());
+            _assets.erase(std::unique(_assets.begin(), _assets.end()), _assets.end());
+            // Both drawables are complete. Index them here so that no intersection has to.
+            drawable->buildIntersectionIndex();
+            if (doubleSided)
+                doubleSided->buildIntersectionIndex();
+
             // Do not change the shared Chonk render-bin StateSet.
             osg::ref_ptr<osg::Group> rendered = new osg::Group();
             rendered->getOrCreateStateSet()->setAttributeAndModes(new osg::CullFace(osg::CullFace::BACK));
             rendered->getOrCreateStateSet()->setAttribute(new osg::FrontFace(osg::FrontFace::COUNTER_CLOCKWISE));
             if (!drawable->empty()) rendered->addChild(drawable);
-            removeChildren(0, getNumChildren());
             if (residual) addChild(residual);
             if (!drawable->empty()) addChild(rendered);
             if (doubleSided && !doubleSided->empty())
@@ -1389,21 +1426,6 @@ namespace
             if (_packUnique)
                 OE_DEBUG << LC << getName() << ": packed " << frontPages->count + bothPages->count
                     << " ordinary meshes" << std::endl;
-        }
-
-        // Ordinary assets publish new payload pointers on reload/unload; retain
-        // their wrappers so the manager can still notify this converted cell.
-        void refresh()
-        {
-            bool changed = false;
-            for (auto& dependency : _dependencies)
-            {
-                dependency.node->refresh();
-                changed |= dependency.node->getRenderRevision() != dependency.revision;
-            }
-            for (auto& dependency : _ordinaryDependencies)
-                changed |= dependency.node->getExternalNode() != dependency.payload;
-            if (changed) rebuild();
         }
     };
 }
@@ -1510,7 +1532,24 @@ ChonkGeometryPage::Ptr
 ChonkGeometryPageBuilder::finish()
 {
     auto page = std::move(_page);
-    return page && !page->_meshes.empty() ? page : ChonkGeometryPage::Ptr();
+    if (!page || page->_meshes.empty())
+        return {};
+
+    // The page is complete and lives as long as its tile; give back what vector growth over-allocated.
+    page->_storage->_vbo_store.shrink_to_fit();
+    page->_storage->_ebo_store.shrink_to_fit();
+
+    // Intersections need each mesh as plain geometry with a KdTree. Make them here, while
+    // loading, so that no query has to. A page stores each mesh's indices relative to that
+    // mesh's first vertex.
+    page->_proxyMeshes.reserve(page->_meshes.size());
+    for (const auto& mesh : page->_meshes)
+    {
+        page->_proxyMeshes.push_back(makeProxyMesh(page->_storage->name(),
+            page->vertices().data() + mesh.firstVertex, mesh.vertexCount,
+            page->indices().data() + mesh.firstIndex, mesh.indexCount));
+    }
+    return page;
 }
 
 Chonk::Ptr
@@ -1572,9 +1611,8 @@ ChonkFactory::convertScene(osg::Node* node, std::shared_ptr<ChonkFactory> factor
     {
         SceneBatchingCheck check;
         node->accept(check);
-        // Static singleton models need neither conversion nor an update wrapper.
-        // External assets retain the wrapper so reloads can change this decision.
-        if (!check.canBatch() && check.dependencies.empty()) return node;
+        // A singleton model keeps its original graph and state, and allocates no Chonk pages.
+        if (!check.canBatch()) return node;
     }
     return new ExternalChonkGroup(node, std::move(factory), packUnique, renderBin, twoSidedRenderBin);
 }
@@ -1649,6 +1687,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
             chonk->_lods.push_back({0u, chonk->_ebo_store.size(), far_pixel_scale, near_pixel_scale});
             chonk->_lods.back().alphaTested = chonk->hasAlphaTest(0, chonk->_vbo_store.size());
             chonk->getBound();
+            chonk->getOrCreateProxyMesh(); // this path does not go through ChonkDrawable::add
         };
         // Reuse the same encoder and material stack for both storage policies.
         ripper.writeMesh = [&](osg::Geometry& geometry, const osg::Matrixd& transform)
@@ -1682,7 +1721,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
         drawable->_batches.reserve(drawable->_batches.size() + staged.size());
         drawable->_batches.merge(staged);
         drawable->_materialArena = textures->getMaterialArena();
-        drawable->_proxy_dirty = true;
+        drawable->_proxyDirty.store(true, std::memory_order_release);
         drawable->dirtyGLObjects();
         drawable->dirtyBound();
         return true;
@@ -1753,7 +1792,7 @@ ChonkFactory::load(osg::Node* node, ChonkDrawable* drawable, float far_pixel_sca
     drawable->_pageBatches.reserve(drawable->_pageBatches.size() + staged.size());
     drawable->_pageBatches.merge(staged);
     drawable->_materialArena = textures->getMaterialArena();
-    drawable->_proxy_dirty = true;
+    drawable->_proxyDirty.store(true, std::memory_order_release);
     drawable->dirtyGLObjects();
     drawable->dirtyBound();
     return true;
@@ -1801,13 +1840,6 @@ ChonkDrawable::ChonkDrawable(int renderBinNumber) :
     // The ICO only accepts drawables for which VBOs or display lists are enabled:
     setUseVertexBufferObjects(true);
     installRenderBin(this);
-
-    // stores the proxy geometry for intersections, etc.
-    _proxy_verts = new osg::Vec3Array();
-    setVertexArray(_proxy_verts);
-    _proxy_indices = new osg::DrawElementsUInt(GL_TRIANGLES);
-    addPrimitiveSet(_proxy_indices);
-
 }
 
 ChonkDrawable::~ChonkDrawable()
@@ -1962,6 +1994,10 @@ ChonkDrawable::add(Chonk::Ptr chonk, const osg::Matrixf& xform, const osg::Vec2f
 {
     if (chonk)
     {
+        // Make the chonk's intersection mesh and KdTree now, while loading, so that no query
+        // has to. Only the first call for a chonk does any work.
+        chonk->getOrCreateProxyMesh();
+
         std::lock_guard<std::mutex> lock(_m);
         if (!acceptsArena(chonk->_materialArena))
         {
@@ -1970,7 +2006,7 @@ ChonkDrawable::add(Chonk::Ptr chonk, const osg::Matrixf& xform, const osg::Vec2f
         }
         _batches[chonk].push_back(makeInstance(chonk->getBound(), xform, local_uv));
         _materialArena = chonk->_materialArena;
-        _proxy_dirty = true;
+        _proxyDirty.store(true, std::memory_order_release);
 
         // flag all graphics states as requiring an update:
         dirtyGLObjects();
@@ -2039,7 +2075,7 @@ ChonkDrawable::add(ChonkGeometryPage::Ptr page, const std::vector<PagePlacement>
     auto& output = _pageBatches[page];
     output.insert(output.end(), encoded.begin(), encoded.end());
     _materialArena = page->_storage->_materialArena;
-    _proxy_dirty = true;
+    _proxyDirty.store(true, std::memory_order_release);
     dirtyGLObjects();
     dirtyBound();
     return true;
@@ -2221,69 +2257,70 @@ ChonkDrawable::releaseGLObjects(osg::State* state) const
 void
 ChonkDrawable::refreshProxy() const
 {
-    if (_proxy_dirty)
+    if (!_proxyDirty.load(std::memory_order_acquire))
+        return;
+
+    std::lock_guard<std::mutex> lock(_m);
+    if (!_proxyDirty.load(std::memory_order_relaxed))
+        return;
+
+    _proxy.clear();
+
+    // Only the list of batches is rebuilt here. The meshes and their KdTrees were made when
+    // each chonk was first placed and when each page was finished.
+    for (const auto& batch : _batches)
     {
-        std::lock_guard<std::mutex> lock(_m);
-
-        _proxy_verts->clear();
-        _proxy_indices->clear();
-
-        // Include selected page ranges in the CPU intersection proxy.
-        std::size_t num_verts = 0, num_indices = 0;
-        for (auto& batch : _batches)
+        const Instances& instances = batch.second;
+        if (!instances.empty())
         {
-            Chonk::Ptr c = batch.first;
-            for (auto& instance : batch.second)
-            {
-                num_verts += c->_vbo_store.size();
-                num_indices += c->_ebo_store.size();
-            }
+            _proxy.add(batch.first->getOrCreateProxyMesh(),
+                &instances.front().xform, unsigned(instances.size()), sizeof(Instance));
         }
-        for (const auto& batch : _pageBatches)
-            for (const auto& placement : batch.second)
-            {
-                const auto& mesh = batch.first->_meshes[placement.mesh];
-                num_verts += mesh.vertexCount;
-                num_indices += mesh.indexCount;
-            }
-        if (num_verts > std::numeric_limits<unsigned>::max())
-            throw std::length_error("Chonk intersection proxy exceeds index capacity");
-        _proxy_verts->reserve(num_verts);
-        _proxy_indices->reserve(num_indices);
+    }
 
-        // and populate
-        unsigned offset = 0;
-        for (auto& batch : _batches)
+    // A page's placements name their mesh one at a time. Each run of one mesh is a batch.
+    for (const auto& batch : _pageBatches)
+    {
+        const ChonkGeometryPage::Ptr& page = batch.first;
+        const std::vector<PageInstance>& placements = batch.second;
+        for (std::size_t first = 0; first < placements.size(); )
         {
-            Chonk::Ptr c = batch.first;
-            for (auto& instance : batch.second)
-            {
-                for (auto& vert : c->_vbo_store)
-                {
-                    _proxy_verts->push_back(vert.position * instance.xform);
-                }
-                for (auto& index : c->_ebo_store)
-                {
-                    _proxy_indices->push_back(index + offset);
-                }
-                offset += c->_vbo_store.size();
-            }
-        }
-        for (const auto& batch : _pageBatches)
-        {
-            const auto& page = *batch.first;
-            for (const auto& placement : batch.second)
-            {
-                const auto& mesh = page._meshes[placement.mesh];
-                for (unsigned i = 0; i < mesh.vertexCount; ++i)
-                    _proxy_verts->push_back(page.vertices()[mesh.firstVertex+i].position * placement.instance.xform);
-                for (unsigned i = 0; i < mesh.indexCount; ++i)
-                    _proxy_indices->push_back(page.indices()[mesh.firstIndex+i] + offset);
-                offset += mesh.vertexCount;
-            }
-        }
+            const ChonkGeometryPage::MeshId mesh = placements[first].mesh;
+            std::size_t end = first + 1;
+            while (end < placements.size() && placements[end].mesh == mesh)
+                ++end;
 
-        _proxy_dirty = false;
+            _proxy.add(page->getProxyMesh(mesh),
+                &placements[first].instance.xform, unsigned(end - first), sizeof(PageInstance));
+            first = end;
+        }
+    }
+
+    _proxyDirty.store(false, std::memory_order_release);
+}
+
+void
+ChonkDrawable::buildIntersectionIndex()
+{
+    refreshProxy();
+    _proxy.buildPlacementTree();
+}
+
+void
+ChonkDrawable::accept(osg::NodeVisitor& nv)
+{
+    if (Util::InstancedGeometryProxy::handles(nv))
+    {
+        refreshProxy();
+        _proxy.accept(nv, *this);
+        return;
+    }
+
+    if (nv.validNodeMask(*this))
+    {
+        nv.pushOntoNodePath(this);
+        nv.apply(*this);
+        nv.popFromNodePath();
     }
 }
 
@@ -2293,7 +2330,7 @@ ChonkDrawable::accept(osg::PrimitiveFunctor& f) const
     if (!empty())
     {
         refreshProxy();
-        osg::Geometry::accept(f);
+        _proxy.accept(f);
     }
 }
 
@@ -2303,8 +2340,19 @@ ChonkDrawable::accept(osg::PrimitiveIndexFunctor& f) const
     if (!empty())
     {
         refreshProxy();
-        osg::Geometry::accept(f);
+        _proxy.accept(f);
     }
+}
+
+bool
+ChonkDrawable::traversePlacements(osg::NodeVisitor& nv)
+{
+    if (empty())
+        return false;
+
+    refreshProxy();
+    _proxy.traverse(nv);
+    return true;
 }
 
 void

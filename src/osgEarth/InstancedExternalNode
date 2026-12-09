@@ -11,7 +11,6 @@
 #include <osg/ref_ptr>
 #include <osgDB/Options>
 
-#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -21,11 +20,11 @@ namespace osgEarth
     class ExternalNodeSerializer;
 
     /**
-     * A reloadable external scene graph rendered at many transforms.
+     * An external scene graph rendered at many transforms.
      *
      * The canonical external graph remains owned by ExternalAssetManager.
-     * The manager prepares and caches one flattened render template per asset
-     * revision. Each batch creates private graph, primitive, winding, and
+     * The manager prepares and caches one flattened render template per asset.
+     * Each batch creates private graph, primitive, winding, and
      * instance-array state while sharing the template's immutable model
      * arrays/VBO and the canonical graph's textures. Instance attributes use
      * a separate batch-local VBO so they cannot alter the shared static VBO.
@@ -36,9 +35,8 @@ namespace osgEarth
      *
      * Static geometry is required for hardware conversion. Unsupported graphs
      * (dynamic callbacks, LODs, nested ExternalNodes, or non-Geometry
-     * drawables) use ordinary shared-node traversal. A successful manager
-     * reload swaps the snapshot on the next update traversal; the explicit
-     * load/reload/unload methods synchronize immediately.
+     * drawables) use ordinary shared-node traversal. The asset is read once,
+     * when the filename is set, and the rendering snapshot is built then.
      *
      * Instance matrices must decompose losslessly into translation, quaternion
      * rotation, and scale. Affine shear falls back to ordinary shared-node
@@ -90,9 +88,7 @@ namespace osgEarth
             return static_cast<unsigned>(_matrices.size());
         }
 
-        bool load();
-        bool reload();
-        void unload();
+        //! Whether the asset's graph is loaded. False only if the file failed to load.
         bool isLoaded() const;
 
         //! Snapshot of the manager's canonical, unmodified graph.
@@ -103,6 +99,10 @@ namespace osgEarth
             return _usingHardwareInstancing;
         }
 
+        //! An opaque reference that keeps the shared asset loaded after this node is gone.
+        //! See ExternalNode::getAssetReference().
+        osg::ref_ptr<osg::Referenced> getAssetReference() const;
+
         //! Asset load failure, if any.
         std::string getLastError() const;
 
@@ -110,16 +110,6 @@ namespace osgEarth
         const std::string& getInstancingError() const {
             return _instancingError;
         }
-
-        /**
-         * Synchronize with manager-wide reload/unload publication now.
-         * Normally the installed update callback calls this once per frame.
-         */
-        void refresh();
-
-        //! Changes whenever the rendering snapshot is rebuilt, including
-        //! matrix edits and manager reload/unload. Read on the update thread.
-        std::uint64_t getRenderRevision() const { return _renderRevision; }
 
     protected:
         ~InstancedExternalNode() override;
@@ -133,9 +123,6 @@ namespace osgEarth
         std::string _readOptionsString;
         osg::ref_ptr<osgDB::Options> _readOptions;
         osg::ref_ptr<ExternalNode> _source;
-        std::uint64_t _observedRevision = 0u;
-        bool _hasObservedRevision = false;
-        std::uint64_t _renderRevision = 0u;
         MatrixList _matrices;
         bool _usingHardwareInstancing = false;
         std::string _instancingError;

@@ -91,7 +91,7 @@ Once you have a reference to the ``MapNode``, you can get to the map::
     // Add an OpenStreetMap image source
     XYZImageLayer* osmLayer = new XYZImageLayer();
     osmLayer->setName("OSM");
-    osmLayer->setURL("http://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png");
+    osmLayer->setURL("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
     osmLayer->setProfile(Profile::create("spherical-mercator"));
     osmLayer->setAttribution("Copyright OpenStreetMap Contributors");
 

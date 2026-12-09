@@ -10,11 +10,13 @@
 #include <osgEarth/ObjectIndex>
 #include <osgEarth/TextureBuffer>
 
-#include <osg/TriangleFunctor>
-#include <osg/KdTree>
+#include <osg/Geode>
 #include <osgDB/ObjectWrapper>
 #include <osgDB/Registry>
 #include <osgUtil/Optimizer>
+
+#include <map>
+#include <set>
 
 #define LC "[DrawInstanced] "
 
@@ -253,6 +255,7 @@ InstanceGeometry::InstanceGeometry(const InstanceGeometry& rhs, const osg::CopyO
     osg::Geometry(rhs),
     _matrices(rhs._matrices)
 {
+    updateProxy();
 }
 
 const std::vector< osg::Matrixf >& InstanceGeometry::getMatrices() const
@@ -268,116 +271,90 @@ osg::Matrixf InstanceGeometry::decodeMatrix(const osg::Matrixf& m)
     return out;
 }
 
-namespace
-{
-    // Triangle functor that collects all triangles for all instance matrices
-    // into a single vertex/index list pair. It also eliminates duplicate verts
-    // if it finds any.
-    struct Mesher
-    {
-        const std::vector<osg::Matrixf>* matrices;
-        osg::Vec3Array* verts;
-        osg::DrawElementsUInt* indices;
-        std::map<osg::Vec3f, unsigned> verts_unique;
-
-        Mesher()
-        {
-            verts = new osg::Vec3Array();
-            indices = new osg::DrawElementsUInt(GL_TRIANGLES);
-        }
-
-        void operator()(const osg::Vec3f& v0, const osg::Vec3f& v1, const osg::Vec3f& v2)
-        {
-            for (const auto& encoded_matrix : *matrices) // make a mutable copy
-            {
-                auto matrix = InstanceGeometry::decodeMatrix(encoded_matrix);
-
-                for (auto& v : { v0, v1, v2 })
-                {
-                    auto v_final = v * matrix;
-                    auto a = verts_unique.insert({ v_final, verts->size() });
-                    if (a.second) verts->push_back(v_final);
-                    indices->push_back(a.first->second);
-                }
-            }
-        }
-    };
-}
-
 void InstanceGeometry::setMatrices(const std::vector< osg::Matrixf >& matrices)
 {
     _matrices = matrices;
-    _mesh = nullptr;
-
-    const osg::Vec3Array* instance_verts = dynamic_cast<const osg::Vec3Array*>(getVertexArray());
-    if (!instance_verts)
-    {
-        return void();
-    }
-
-    // Collect all the triangles for the proxy mesh
-    osg::TriangleFunctor<Mesher> mesher;
-    mesher.matrices = &matrices;
-    
-    // Pre-allocate space
-    mesher.verts->reserve(instance_verts->size() * matrices.size());
-    unsigned total_indices = 0;
-    for (auto& ps : getPrimitiveSetList())
-        total_indices += ps->getNumIndices();
-    mesher.indices->reserve(total_indices * matrices.size());
-
-    this->accept(mesher);
-
-    // Make a new proxy mesh:
-    _mesh = new osg::Geometry();
-    _mesh->setVertexArray(mesher.verts);
-    _mesh->addPrimitiveSet(mesher.indices);
-
-    if (osgDB::Registry::instance()->getKdTreeBuilder())
-    {
-        osg::ref_ptr< osg::KdTreeBuilder > kdTreeBuilder = osgDB::Registry::instance()->getKdTreeBuilder()->clone();
-        _mesh->accept(*kdTreeBuilder.get());
-        if (_mesh->getShape())
-        {
-            setShape(_mesh->getShape());
-        }
-    }
-
+    updateProxy();
     dirtyBound();
+}
+
+void InstanceGeometry::updateProxy()
+{
+    _proxy.clear();
+
+    if (_matrices.empty() || !dynamic_cast<const osg::Vec3Array*>(getVertexArray()))
+        return;
+
+    // The mesh that intersections are tested against, and the drawable a hit reports. It
+    // shares this geometry's arrays and primitive sets, so it adds no copy of either, and a
+    // hit's indexList can be used with any of them (per-vertex object IDs, for example). It
+    // has to be a separate object because this geometry's own bounds and functors describe
+    // every instance, while an intersector that has been moved into one instance's space
+    // needs the bounds and triangles of one.
+    osg::ref_ptr<osg::Geometry> mesh = new osg::Geometry();
+    mesh->setName(getName());
+    mesh->setUseDisplayList(false);
+    mesh->setUseVertexBufferObjects(false); // never drawn, so it must not claim buffer objects
+    mesh->setVertexArray(getVertexArray());
+    mesh->setNormalArray(getNormalArray());
+    mesh->setColorArray(getColorArray());
+    for (unsigned i = 0; i < getNumTexCoordArrays(); ++i)
+        mesh->setTexCoordArray(i, getTexCoordArray(i));
+    for (unsigned i = 0; i < getNumVertexAttribArrays(); ++i)
+        mesh->setVertexAttribArray(i, getVertexAttribArray(i));
+    for (auto& primitives : getPrimitiveSetList())
+        mesh->addPrimitiveSet(primitives.get());
+
+    _proxy.add(mesh.get(), _matrices.data(), unsigned(_matrices.size()));
+
+    // Every instance is known here, so index them now and leave nothing for the first intersection.
+    _proxy.buildPlacementTree();
+}
+
+void InstanceGeometry::accept(osg::NodeVisitor& nv)
+{
+    if (!_proxy.empty() && Util::InstancedGeometryProxy::handles(nv))
+    {
+        _proxy.accept(nv, *this);
+        return;
+    }
+
+    if (nv.validNodeMask(*this))
+    {
+        nv.pushOntoNodePath(this);
+        nv.apply(*this);
+        nv.popFromNodePath();
+    }
+}
+
+bool InstanceGeometry::traversePlacements(osg::NodeVisitor& nv)
+{
+    if (_proxy.empty())
+        return false;
+
+    _proxy.traverse(nv);
+    return true;
 }
 
 void InstanceGeometry::accept(osg::PrimitiveFunctor& f) const
 {
-    if (_mesh.valid())
-    {
-        _mesh->accept(f);
-    }
-    else
-    {
+    if (_proxy.empty())
         osg::Geometry::accept(f);
-    }
+    else
+        _proxy.accept(f);
 }
 
 void InstanceGeometry::accept(osg::PrimitiveIndexFunctor & f) const
 {
-    if (_mesh.valid())
-    {
-        _mesh->accept(f);
-    }
-    else
-    {
+    if (_proxy.empty())
         osg::Geometry::accept(f);
-    }
+    else
+        _proxy.accept(f);
 }
 
 osg::BoundingBox InstanceGeometry::computeBoundingBox() const
 {
-    osg::BoundingBox bbox;
-    if (_mesh.valid())
-    {
-        bbox = _mesh->computeBoundingBox();
-    }
-    return bbox;
+    return _proxy.computeBoundingBox();
 }
 
 
@@ -449,18 +426,53 @@ public:
 
     virtual void apply(osg::Geometry& geometry)
     {
+        // A geometry with several parents is reached once per parent. Convert it only once.
+        if (dynamic_cast<InstanceGeometry*>(&geometry))
+            return;
+
         osg::ref_ptr< InstanceGeometry > instanced = new InstanceGeometry(geometry);
         instanced->setMatrices(_matrices);
-        unsigned int geometryParentCount = geometry.getNumParents();
-        for (unsigned int i = 0; i < geometryParentCount; i++)
+
+        // Iterate a copy of the parent list, because replaceChild edits the original.
+        const osg::Node::ParentList parents = geometry.getParents();
+        for (osg::Group* parent : parents)
         {
-            geometry.getParent(i)->replaceChild(&geometry, instanced.get());
+            parent->replaceChild(&geometry, instanced.get());
+
+            if (osg::Geode* geode = parent->asGeode())
+                _geodes.insert(geode);
         }
 
         instanced->setDrawCallback(new DC());
     }
 
+    //! Swaps each osg::Geode that received an InstanceGeometry for an osg::Group with the same
+    //! children, state and callbacks. Call it after the traversal, never during it.
+    //!
+    //! OSG's IntersectionVisitor hands a Geode's drawables straight to the intersector. That
+    //! bypasses InstanceGeometry::accept(NodeVisitor&) and leaves the intersector to test every
+    //! triangle of every instance. A Group dispatches to each child instead, which lets the
+    //! geometry cull instances first. Rendering treats the two parents alike.
+    void replaceGeodes()
+    {
+        for (const auto& geode : _geodes)
+        {
+            const osg::Node::ParentList parents = geode->getParents();
+            if (parents.empty())
+                continue; // nowhere to put a replacement
+
+            osg::ref_ptr<osg::Group> group = new osg::Group(*geode, osg::CopyOp::SHALLOW_COPY);
+            for (osg::Group* parent : parents)
+                parent->replaceChild(geode.get(), group.get());
+
+            // Something else may still hold the Geode. It must not go on parenting these children.
+            geode->removeChildren(0, geode->getNumChildren());
+        }
+        _geodes.clear();
+    }
+
     std::vector< osg::Matrixf > _matrices;
+    std::set< osg::ref_ptr<osg::Geode> > _geodes;
 };
 
 
@@ -624,6 +636,7 @@ DrawInstanced::convertGraphToUseDrawInstanced( osg::Group* parent )
 
         MakeInstanceGeometryVisitor makeInstanced(matrices);
         instanceGroup->accept(makeInstanced);
+        makeInstanced.replaceGeodes();
 
         parent->addChild( instanceGroup );
 

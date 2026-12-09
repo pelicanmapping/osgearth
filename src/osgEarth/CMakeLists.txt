@@ -217,6 +217,7 @@ SET(TARGET_H
     Expression
     ExternalNode
     InstancedExternalNode
+    InstancedGeometryProxy
     Extension
     ExtrudeGeometryFilter
     ExtrusionSymbol
@@ -593,6 +594,7 @@ set(TARGET_SRC
     Expression.cpp
     ExternalNode.cpp
     InstancedExternalNode.cpp
+    InstancedGeometryProxy.cpp
     Extension.cpp
     ExtrudeGeometryFilter.cpp
     ExtrusionSymbol.cpp

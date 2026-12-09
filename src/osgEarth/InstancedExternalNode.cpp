@@ -19,7 +19,6 @@
 #include <osg/Geometry>
 #include <osg/LOD>
 #include <osg/MatrixTransform>
-#include <osg/NodeCallback>
 #include <osg/Program>
 #include <osg/Transform>
 #include <osgDB/ObjectWrapper>
@@ -579,7 +578,7 @@ namespace
             "osgEarth::InstancedExternalNode shared prepared template");
         prepared->addChild(snapshot.get());
 
-        // Bake static internal transforms once per managed asset revision.
+        // Bake static internal transforms once per managed asset.
         // All batches can then share the resulting immutable vertex arrays.
         MakeTransformsStaticVisitor makeStatic;
         prepared->accept(makeStatic);
@@ -674,17 +673,6 @@ namespace
         InstanceBuilder builder;
         unsigned installedGeometryCount = 0u;
     };
-
-    struct RefreshCallback : public osg::NodeCallback
-    {
-        void operator()(osg::Node* node, osg::NodeVisitor* visitor) override
-        {
-            auto* external = dynamic_cast<InstancedExternalNode*>(node);
-            if (external)
-                external->refresh();
-            traverse(node, visitor);
-        }
-    };
 }
 
 InstancedExternalNode::InstancedExternalNode() :
@@ -692,7 +680,6 @@ InstancedExternalNode::InstancedExternalNode() :
 {
     _source->setInstancingStats(0u, false, false);
     setDataVariance(osg::Object::DYNAMIC);
-    setUpdateCallback(new RefreshCallback());
 }
 
 InstancedExternalNode::InstancedExternalNode(
@@ -722,10 +709,9 @@ InstancedExternalNode::InstancedExternalNode(
     if (getNumChildren() > 0u)
         removeChildren(0u, getNumChildren());
     setDataVariance(osg::Object::DYNAMIC);
-    setUpdateCallback(new RefreshCallback());
     if (!_filename.empty())
         _source->setFileName(_filename, _readOptions.get());
-    refresh();
+    rebuild(_source->getExternalNode().get());
 }
 
 InstancedExternalNode::~InstancedExternalNode() = default;
@@ -741,12 +727,9 @@ InstancedExternalNode::setFileName(
         _readOptions->getOptionString() : std::string();
 
     const bool result = _source->setFileName(filename, _readOptions.get());
-    osg::ref_ptr<osg::Node> current;
-    _source->getAssetSnapshot(current, _observedRevision);
-    _hasObservedRevision = true;
     // Filename/options changes are identity changes even if a custom reader
     // happens to return the same osg::Node pointer for both requests.
-    rebuild(current.get());
+    rebuild(_source->getExternalNode().get());
     return result;
 }
 
@@ -755,29 +738,6 @@ InstancedExternalNode::setMatrices(const MatrixList& matrices)
 {
     _matrices = matrices;
     rebuild(_source->getExternalNode().get());
-}
-
-bool
-InstancedExternalNode::load()
-{
-    const bool result = _source->load();
-    refresh();
-    return result;
-}
-
-bool
-InstancedExternalNode::reload()
-{
-    const bool result = _source->reload();
-    refresh();
-    return result;
-}
-
-void
-InstancedExternalNode::unload()
-{
-    _source->unload();
-    refresh();
 }
 
 bool
@@ -792,6 +752,12 @@ InstancedExternalNode::getExternalNode() const
     return _source->getExternalNode();
 }
 
+osg::ref_ptr<osg::Referenced>
+InstancedExternalNode::getAssetReference() const
+{
+    return _source->getAssetReference();
+}
+
 std::string
 InstancedExternalNode::getLastError() const
 {
@@ -799,23 +765,8 @@ InstancedExternalNode::getLastError() const
 }
 
 void
-InstancedExternalNode::refresh()
-{
-    osg::ref_ptr<osg::Node> current;
-    std::uint64_t revision = 0u;
-    _source->getAssetSnapshot(current, revision);
-    if (_hasObservedRevision && revision == _observedRevision)
-        return;
-
-    _observedRevision = revision;
-    _hasObservedRevision = true;
-    rebuild(current.get());
-}
-
-void
 InstancedExternalNode::rebuild(osg::Node* source)
 {
-    ++_renderRevision;
     osg::ref_ptr<osg::Group> replacement = new osg::Group();
     replacement->setName("osgEarth::InstancedExternalNode rendering graph");
     _usingHardwareInstancing = false;
@@ -861,17 +812,11 @@ InstancedExternalNode::buildHardwareGraph(
     osg::ref_ptr<osg::Node> preparedTemplate;
     unsigned preparedGeometryCount = 0u;
     std::string preparationError;
-    if (!_source->getInstancingTemplate(
-            _observedRevision,
-            templateReady,
-            preparedTemplate,
-            preparedGeometryCount,
-            preparationError))
-    {
-        _instancingError =
-            "external asset changed while preparing hardware instancing";
-        return false;
-    }
+    _source->getInstancingTemplate(
+        templateReady,
+        preparedTemplate,
+        preparedGeometryCount,
+        preparationError);
 
     if (!templateReady)
     {
@@ -884,20 +829,13 @@ InstancedExternalNode::buildHardwareGraph(
             candidateGeometryCount,
             candidateError);
 
-        if (!_source->installInstancingTemplate(
-                _observedRevision,
-                candidate.get(),
-                candidateGeometryCount,
-                candidateError,
-                preparedTemplate,
-                preparedGeometryCount,
-                preparationError))
-        {
-            _instancingError =
-                "external asset changed while installing its shared "
-                "instancing template";
-            return false;
-        }
+        _source->installInstancingTemplate(
+            candidate.get(),
+            candidateGeometryCount,
+            candidateError,
+            preparedTemplate,
+            preparedGeometryCount,
+            preparationError);
     }
 
     if (!preparationError.empty())
@@ -1082,26 +1020,6 @@ namespace osgEarth { namespace Serializers { namespace InstancedExternalNode
         return true;
     }
 
-    struct RestoreRefreshCallback : public osgDB::FinishedObjectReadCallback
-    {
-        void objectRead(osgDB::InputStream&, osg::Object& object) override
-        {
-            auto& node = static_cast<osgEarth::InstancedExternalNode&>(object);
-            // osg::Node's serializer can replace the constructor's internal
-            // refresh callback with a plain NodeCallback. Restore refresh
-            // after all fields are read, preserving any application callbacks.
-            for (osg::Callback* callback = node.getUpdateCallback(); callback;
-                 callback = callback->getNestedCallback())
-            {
-                if (dynamic_cast<RefreshCallback*>(callback))
-                    return;
-            }
-            osg::ref_ptr<RefreshCallback> refresh = new RefreshCallback;
-            refresh->setNestedCallback(node.getUpdateCallback());
-            node.setUpdateCallback(refresh.get());
-        }
-    };
-
     REGISTER_OBJECT_WRAPPER(
         InstancedExternalNode,
         new osgEarth::InstancedExternalNode,
@@ -1109,6 +1027,5 @@ namespace osgEarth { namespace Serializers { namespace InstancedExternalNode
         "osg::Object osg::Node osgEarth::InstancedExternalNode")
     {
         ADD_USER_SERIALIZER(ExternalInstances);
-        wrapper->addFinishedObjectReadCallback(new RestoreRefreshCallback);
     }
 }}}

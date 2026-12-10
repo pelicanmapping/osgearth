@@ -122,7 +122,7 @@ main(int argc, char** argv)
 
     // add a semi-transparent XYZ layer:
     XYZImageLayer* osm = new XYZImageLayer();
-    osm->setURL("http://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png");
+    osm->setURL("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
     osm->setProfile(Profile::create(Profile::SPHERICAL_MERCATOR));
     osm->setOpacity(0.5f);
     map->addLayer(osm);

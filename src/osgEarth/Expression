@@ -125,7 +125,10 @@ namespace osgEarth
             return construct(evaluateExpression(_expression, args...));
         }
 
-        //! Return a copy of the literal value
+        //! True when eval can return a value without a feature or script context.
+        bool isLiteral() const { return _literal.isSet() || _preevaluated.isSet(); }
+
+        //! Return the stored literal or pre-evaluated value.
         inline const T& literal() const
         {
             if (_literal.isSet())

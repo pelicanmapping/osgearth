@@ -19,19 +19,15 @@ CLASS: XYZElevationLayer (inherits from [ElevationLayer](elevation.md))
 
 ### Examples
 
-In this example, the template URL contains both an optional "round-robin" character set and the required z/x/y tile parameters. The round-robin set will cycle between three servers that balance the load of the requests:
-
-* a.tile.openstreetmap.org
-* b.tile.openstreetmap.org
-* c.tile.openstreetmap.org
-
-osgEarth will fill in the x/y/z parameters based on the current tile request during run-time.
+In this example, the template URL contains the required z/x/y tile parameters. osgEarth will fill them in based on the current tile request during run-time.
 
 ```xml
 <XYZImage name="OSM Vector Map">
-    <url>http://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png</url>
+    <url>https://tile.openstreetmap.org/{z}/{x}/{y}.png</url>
     <profile>spherical-mercator</profile>
     <attribution>&#169;OpenStreetMap contributors</attribution>
 </XYZImage>
 ```
+
+The template can also contain an optional "round-robin" character set in square brackets. For a server that is spread over several hosts, `https://[abc].tiles.example.com/{z}/{x}/{y}.png` cycles between `a.tiles.example.com`, `b.tiles.example.com` and `c.tiles.example.com` to balance the load of the requests. OpenStreetMap no longer uses the a/b/c subdomains, so its URL doesn't need one.
 

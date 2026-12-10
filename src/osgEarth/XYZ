@@ -63,7 +63,7 @@ namespace osgEarth
      * The template pattern will vary depending on the structure of the data source.
      * Here is an example URL:
      *
-     *    http://[abc].tile.openstreetmap.org/{z}/{x}/{y}.png
+     *    https://[abc].tiles.example.com/{z}/{x}/{y}.png
      *
      * {z} is the level of detail. {x} and {y} are the tile indices at that
      * level of detail. The [] delimiters indicate a URL "rotation"; for each

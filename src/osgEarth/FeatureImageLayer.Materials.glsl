@@ -43,7 +43,7 @@ void oe_fil_material_vertex(inout vec4 vertex)
 #extension GL_NV_gpu_shader5 : require
 #pragma include MaterialArena.glsl
 #pragma include PBRMaterial.glsl
-layout(binding = 12, std430) readonly buffer FeatureImageMaterialSlots { uvec4 oe_fil_slots[]; };
+layout(binding = 18, std430) readonly buffer FeatureImageMaterialSlots { uvec4 oe_fil_slots[]; };
 in vec2 oe_fil_materialUV;
 flat in vec4 oe_fil_materialOrigin;
 in vec3 oe_fil_viewPosition;

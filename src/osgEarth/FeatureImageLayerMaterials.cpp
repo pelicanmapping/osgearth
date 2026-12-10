@@ -137,7 +137,7 @@ void FeatureImageLayerMaterials::apply(TextureArena* arena, osg::State& state)
         gl.buffer->uploadData(registration->slots);
         gl.buffer->unbind();
     }
-    gl.buffer->bindBufferBase(12);
+    gl.buffer->bindBufferBase(18);
 }
 
 osg::Matrixd FeatureImageLayerMaterials::worldToMaterial(const osg::Vec3d& eye)

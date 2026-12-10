@@ -1,0 +1,41 @@
+<map name="Public Gaussian splat demos">
+    <ArcGISServerImage name="Esri World Imagery">
+        <url>https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer</url>
+    </ArcGISServerImage>
+    <XYZElevation name="Terrain">
+        <url>https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png</url>
+        <elevation_encoding>terrarium</elevation_encoding>
+        <max_level>13</max_level>
+        <vdatum>egm96</vdatum>
+    </XYZElevation>
+    <!-- Demo source: https://www.arcgis.com/home/item.html?id=94dfbfbb63c44c6eb3bfb1215f456dce -->
+    <ThreeDTiles name="Esri Redlands campus">
+        <url>https://tiles.arcgis.com/tiles/uujCiiEZAflDbdxE/arcgis/rest/services/Esri_Redlands_Campus_Drone_3D_Gaussian_Splat/3DTilesServer/tileset.json</url>
+        <max_sse>8</max_sse>
+    </ThreeDTiles>
+    <!-- Demo source: https://www.arcgis.com/home/item.html?id=337bfffd9c364d1686b351141d63f3d5 -->
+    <ThreeDTiles name="Alcatraz Island - VCTO Labs">
+        <url>https://tiles.arcgis.com/tiles/uujCiiEZAflDbdxE/arcgis/rest/services/Alcatraz_Drone_3D_GaussianSplat/3DTilesServer/tileset.json</url>
+        <max_sse>8</max_sse>
+    </ThreeDTiles>
+    <!-- Demo source: https://www.arcgis.com/home/item.html?id=9c3cef8c4d9545be83574365d4f929d8 -->
+    <ThreeDTiles name="Boston - Bluesky International LLC">
+        <url>https://tiles.arcgis.com/tiles/uujCiiEZAflDbdxE/arcgis/rest/services/Boston_Aerial_3D_Gaussian_Splat/3DTilesServer/tileset.json</url>
+        <max_sse>8</max_sse>
+    </ThreeDTiles>
+    <!-- Demo source: https://www.arcgis.com/home/item.html?id=21c053ee253a49568e0cdf3a726465cd -->
+    <ThreeDTiles name="Notre-Dame - Esri France and SDIS 78">
+        <url>https://tiles.arcgis.com/tiles/uujCiiEZAflDbdxE/arcgis/rest/services/Coll%C3%A9giale_Mantes_la_Jolie_Drone_3D_Gaussian_Splat/3DTilesServer/tileset.json</url>
+        <max_sse>8</max_sse>
+    </ThreeDTiles>
+    <viewpoints home="0">
+        <viewpoint name="Esri Redlands campus" long="-117.195628" lat="34.057550"
+                   height="368" heading="28" pitch="-48" range="900"/>
+        <viewpoint name="Alcatraz Island" long="-122.422783" lat="37.826788"
+                   height="6" heading="260" pitch="-31" range="820"/>
+        <viewpoint name="Boston" long="-71.061057" lat="42.361194"
+                   height="16" heading="110" pitch="-32" range="2500"/>
+        <viewpoint name="Notre-Dame, Mantes-la-Jolie" long="1.720364" lat="48.990339"
+                   height="93.5" heading="215" pitch="-22" range="245"/>
+    </viewpoints>
+</map>

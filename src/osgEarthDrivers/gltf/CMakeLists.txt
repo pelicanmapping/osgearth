@@ -1,10 +1,17 @@
 set(TARGET_H
+    GaussianSplats.h
     GLTFReader.h
     GLTFWriter.h
     B3DMReader.h
 )
 
+set(SPLAT_SHADERS GaussianSplats.vert.glsl GaussianSplats.geom.glsl GaussianSplats.frag.glsl)
+set(SPLAT_PROGRAM "${CMAKE_CURRENT_BINARY_DIR}/GaussianSplatProgram.cpp")
+configure_shaders(GaussianSplatProgram.cpp.in ${SPLAT_PROGRAM} ${SPLAT_SHADERS})
+
 set(TARGET_SRC
+    GaussianSplats.cpp
+    ${SPLAT_PROGRAM}
     ReaderWriterGLTF.cpp
 )
 
@@ -35,4 +42,10 @@ find_package(WebP QUIET)
 if(TARGET WebP::webp)
     target_link_libraries(osgdb_gltf PRIVATE WebP::webp)
     target_compile_definitions(osgdb_gltf PRIVATE OSGEARTH_GLTF_HAVE_WEBP)
+endif()
+
+find_package(spz CONFIG QUIET)
+if(TARGET spz::spz)
+    target_link_libraries(osgdb_gltf PRIVATE spz::spz)
+    target_compile_definitions(osgdb_gltf PRIVATE OSGEARTH_GLTF_HAVE_SPZ)
 endif()

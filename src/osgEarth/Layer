@@ -584,8 +584,11 @@ namespace osgEarth
     extern "C" void osgdb_osgearth_##NAME(void) {} \
     static osgEarth::RegisterPluginLoader< osgEarth::PluginLoader<CLASS, osgEarth::Layer> > g_proxy_##CLASS_##NAME(OE_STRINGIFY(osgearth_layer_##NAME));
 
+//! Static builds: references the anchor function REGISTER_OSGEARTH_LAYER emits, so the linker keeps the
+//! layer's object file and with it the layer registration. Use it in the application, once per layer name.
+//! Requires <osgDB/Registry>. Like OSG's USE_OSGPLUGIN, the proxy calls the anchor through a function pointer.
 #define USE_OSGEARTH_LAYER(NAME) \
     extern "C" void osgdb_osgearth_##NAME(void); \
-    static osgDB::PluginFunctionProxy proxy_osgearth_layer_##NAME(OE_STRINGIFY(osgdb_osgearth_##NAME));
+    static osgDB::PluginFunctionProxy proxy_osgearth_layer_##NAME(osgdb_osgearth_##NAME);
 
 } // namespace osgEarth

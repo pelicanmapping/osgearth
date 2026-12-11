@@ -38,6 +38,13 @@ jobs:
       with:
         submodules: recursive
 
+    - name: Free disk space
+      shell: pwsh
+      run: |
+        if (Test-Path -LiteralPath 'C:\Android\android-sdk') {
+          Remove-Item -LiteralPath 'C:\Android\android-sdk' -Recurse -Force -ErrorAction Stop
+        }
+
     - name: Cloning vcpkg main branch (windows)
       shell: 'bash'
       run: |
@@ -77,7 +84,7 @@ jobs:
       shell: bash
       working-directory: ${{ runner.workspace }}/build
       run: |
-        cmake $GITHUB_WORKSPACE/share/ExternalProject -DCMAKE_BUILD_TYPE=release -DCMAKE_TOOLCHAIN_FILE=${{ matrix.VCPKG_WORKSPACE }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_MANIFEST_DIR=$GITHUB_WORKSPACE/share/ExternalProject -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}
+        cmake $GITHUB_WORKSPACE/share/ExternalProject -DCMAKE_BUILD_TYPE=release -DCMAKE_TOOLCHAIN_FILE=${{ matrix.VCPKG_WORKSPACE }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_MANIFEST_DIR=$GITHUB_WORKSPACE/share/ExternalProject -DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }} -DVCPKG_INSTALL_OPTIONS=--clean-after-build
 
     - name: Build
       working-directory: ${{ runner.workspace }}/build

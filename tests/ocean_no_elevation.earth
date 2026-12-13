@@ -6,11 +6,11 @@ osgEarth Sample - Ocean without elevation data
     <xi:include href="readymap_imagery.xml"/>
     
     <Ocean>
-        <color>#1D2C4FFF</color>
+        <color>#123D52FF</color>
         <max_altitude>1e10</max_altitude>
-        <mask_layer>ocean_mask</mask_layer>
-        <use_bathymetry>false</use_bathymetry>
-        <shader_define>IS_OCEAN</shader_define>
+        <wave_height>2.5</wave_height>
+        <swell_wavelength>132</swell_wavelength>
+        <fft_mix>0</fft_mix>
     </Ocean>
     
     <TMSImage name="ocean_mask" visible="false" shared="true">

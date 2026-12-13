@@ -137,6 +137,46 @@ namespace
     };
 
     REGISTER_OSGPLUGIN(SHADERGEN_PL_EXTENSION, OSGEarthShaderGenPseudoLoader)
+
+    //! Replaces a BIND_OVERALL color array that is not float (e.g. the Vec4ubArray many models carry) with an
+    //! equivalent Vec4Array. osgEarth always enables vertex attribute aliasing, and OSG's alias dispatchers for
+    //! overall attributes only handle float arrays: any other overall color is silently dropped and the color
+    //! attribute keeps whatever value an earlier draw left in it (black on a GL2 context, so textured models
+    //! render black). Unsigned byte colors are normalized to [0,1] like glColor4ubv would. Not thread-safe:
+    //! call while the geometry is not being drawn (the shader generator runs on newly loaded data).
+    void convertOverallColorToFloat(osg::Geometry* geom)
+    {
+        const osg::Array* colors = geom ? geom->getColorArray() : nullptr;
+        if (!colors || colors->getBinding() != osg::Array::BIND_OVERALL || colors->getNumElements() == 0)
+            return;
+
+        osg::Vec4f color;
+        switch (colors->getType())
+        {
+        case osg::Array::Vec4ubArrayType: {
+            const osg::Vec4ub& c = static_cast<const osg::Vec4ubArray*>(colors)->front();
+            color.set(c.r() / 255.0f, c.g() / 255.0f, c.b() / 255.0f, c.a() / 255.0f);
+            break; }
+        case osg::Array::Vec3ubArrayType: {
+            const osg::Vec3ub& c = static_cast<const osg::Vec3ubArray*>(colors)->front();
+            color.set(c.r() / 255.0f, c.g() / 255.0f, c.b() / 255.0f, 1.0f);
+            break; }
+        case osg::Array::Vec4dArrayType: {
+            const osg::Vec4d& c = static_cast<const osg::Vec4dArray*>(colors)->front();
+            color.set((float)c.r(), (float)c.g(), (float)c.b(), (float)c.a());
+            break; }
+        case osg::Array::Vec3dArrayType: {
+            const osg::Vec3d& c = static_cast<const osg::Vec3dArray*>(colors)->front();
+            color.set((float)c.x(), (float)c.y(), (float)c.z(), 1.0f);
+            break; }
+        default:
+            return; // float arrays are dispatched fine; other types are not color formats OSG supports
+        }
+
+        osg::ref_ptr<osg::Vec4Array> converted = new osg::Vec4Array(osg::Array::BIND_OVERALL, 1);
+        converted->front() = color;
+        geom->setColorArray(converted.get());
+    }
 }
 
 //------------------------------------------------------------------------
@@ -618,6 +658,9 @@ ShaderGenerator::apply( osg::Drawable* drawable )
                     osgUtil::SmoothingVisitor normal_gen;
                     geom->accept(normal_gen);
                 }
+
+                // an overall non-float color would be dropped under attribute aliasing
+                convertOverallColorToFloat(geom);
             }
 
             if ( processGeometry(geom, ss.get(), replacement) )

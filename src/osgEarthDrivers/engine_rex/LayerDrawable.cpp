@@ -100,6 +100,19 @@ LayerDrawableGL3::drawImplementation(osg::RenderInfo& ri) const
             ext->glUniform1i(pps._layerUidUL, uid);
         }
 
+        // All tiles draw through the state's shared VertexArrayState, which skips re-specifying an
+        // attribute when the new osg::Array pointer (and modified count) equals the cached one. That
+        // cache outlives the frame: once the last tile drawn is retired, its arrays are freed, and a new
+        // tile's array allocated at the same address would be taken as "already set up" while its
+        // attribute binding points at a deleted buffer, so the draw reads a buffer offset as client
+        // memory and crashes. Arrays drawn within this call are kept alive by the render graph, so
+        // forgetting the cached arrays once per draw is enough.
+        if (osg::VertexArrayState* vas = ri.getState()->getCurrentVertexArrayState())
+        {
+            vas->lazyDisablingOfVertexAttributes();
+            vas->applyDisablingOfVertexAttributes(*ri.getState());
+        }
+
         // Draw all tile commands that intersect their respective layer's extent;
         // AND draw all tiles in the first layer regardless. This will prevent
         // holes from appearing in the terrain skin because of the "first LOD"

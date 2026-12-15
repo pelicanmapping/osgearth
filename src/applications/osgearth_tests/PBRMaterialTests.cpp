@@ -112,6 +112,38 @@ namespace
         return result;
     }
 
+    //! The Texture2D a loaded primitive binds on a texture unit; null when the unit is empty.
+    osg::Texture2D* textureOnUnit(osg::Geometry* geometry, unsigned unit)
+    {
+        return dynamic_cast<osg::Texture2D*>(geometry->getStateSet()->getTextureAttribute(unit, osg::StateAttribute::TEXTURE));
+    }
+
+    //! The Chonk extended material slot a texture is tagged with; -1 when it has none.
+    int extendedSlot(const osg::Texture* texture)
+    {
+        int slot = -1;
+        texture->getUserValue(CHONK_HINT_EXTENDED_MATERIAL_SLOT, slot);
+        return slot;
+    }
+
+    //! Adds textures 1 and 2 on the fixture's image: 1 with a new sampler (S mirrors, T clamps), 2 with none (both
+    //! repeat). Their wrap modes tell which texture a map was built from, and keep them apart from the fixture's
+    //! own maps, which Chonk would otherwise merge into one arena texture (same image and sampler).
+    void addSensorSources(GLTFFixture& fixture)
+    {
+        Util::Json::Value mirrored(Util::Json::objectValue);
+        mirrored["wrapS"] = 33648;
+        mirrored["wrapT"] = 33071;
+        fixture.json["samplers"].append(mirrored);
+        Util::Json::Value clamped(Util::Json::objectValue);
+        clamped["source"] = 0;
+        clamped["sampler"] = 1;
+        Util::Json::Value repeated(Util::Json::objectValue);
+        repeated["source"] = 0;
+        fixture.json["textures"].append(clamped);
+        fixture.json["textures"].append(repeated);
+    }
+
     //! The nearest StateSet at or above a loaded node that names the given define; null when none does. The
     //! model must still be alive (GLTFFixture keeps it), since this follows each node's first parent.
     osg::StateSet* stateWithDefine(osg::Node* node, const std::string& define)
@@ -214,6 +246,86 @@ TEST_CASE("glTF converts channels and factors to shared PBR materials", "[pbr][g
     REQUIRE(material(skip[0])->albedo.valid());
     REQUIRE_FALSE(material(skip[0])->normal.valid());
     REQUIRE_FALSE(material(skip[0])->pbr.valid());
+}
+
+// A material's extras.sensorTextures load as linear textures on units 5 (emat2) and 6 (emat3), tagged with Chonk's
+// extended material slots 0 and 1 and shared by every primitive of the material, so Chonk rips them into the
+// material's two extended maps. A missing key leaves its unit empty; gltfSkipImagery loads none.
+TEST_CASE("glTF sensor textures load as Chonk extended material textures", "[pbr][gltf]")
+{
+    GLTFFixture fixture;
+    auto plain = fixture.load();
+    REQUIRE(textureOnUnit(plain[0], 5) == nullptr);
+    REQUIRE(textureOnUnit(plain[0], 6) == nullptr);
+
+    addSensorSources(fixture);
+    // sensorTextures as the only extras member: Config's JSON parser makes it the root rather than a child.
+    auto& extras = fixture.json["materials"][0u]["extras"];
+    extras["sensorTextures"]["emat2"]["index"] = 1;
+    extras["sensorTextures"]["emat3"]["index"] = 2;
+    auto both = fixture.load();
+    auto* slot0 = textureOnUnit(both[0], 5);
+    auto* slot1 = textureOnUnit(both[0], 6);
+    REQUIRE(slot0 != nullptr);
+    REQUIRE(slot1 != nullptr);
+    CHECK(extendedSlot(slot0) == 0);
+    CHECK(extendedSlot(slot1) == 1);
+    CHECK(slot0->getWrap(osg::Texture::WRAP_S) == osg::Texture::MIRROR);
+    CHECK(slot0->getWrap(osg::Texture::WRAP_T) == osg::Texture::CLAMP_TO_EDGE);
+    CHECK(slot1->getWrap(osg::Texture::WRAP_T) == osg::Texture::REPEAT);
+    // Weights, not color: each keeps its image's linear format, though the base color samples the same image as sRGB.
+    REQUIRE(material(both[0])->albedo->getInternalFormat() == GL_SRGB8_ALPHA8);
+    CHECK(slot0->getInternalFormat() != GL_SRGB8_ALPHA8);
+    CHECK(slot0->getInternalFormat() == slot0->getImage()->getInternalTextureFormat());
+    CHECK(slot1->getInternalFormat() == slot1->getImage()->getInternalTextureFormat());
+    // Chonk's texture arena deduplicates by pointer, so primitives of one material must share the objects.
+    CHECK(textureOnUnit(both[1], 5) == slot0);
+    CHECK(textureOnUnit(both[1], 6) == slot1);
+
+    osg::ref_ptr<TextureArena> textures = new TextureArena();
+    ChonkFactory factory(textures.get());
+    auto chonk = factory.getOrCreateChonk(both[0].get());
+    REQUIRE(chonk);
+    const ChonkMaterial* ripped = nullptr;
+    for (const auto& candidate : chonk->_materials)
+        if (candidate && candidate->textures[0] >= 0) ripped = candidate.get();
+    REQUIRE(ripped != nullptr);
+    // Material texture order: albedo, normal, pbr, material1 (slot 0), material2 (slot 1).
+    REQUIRE(ripped->textures[3] >= 0);
+    REQUIRE(ripped->textures[4] >= 0);
+    CHECK(textures->find(unsigned(ripped->textures[3]))->osgTexture() == slot0);
+    CHECK(textures->find(unsigned(ripped->textures[4]))->osgTexture() == slot1);
+
+    // Another extras member keeps sensorTextures a child of the parsed root.
+    extras["sensorTextures"].removeMember("emat2");
+    extras["author"] = "test";
+    auto only = fixture.load();
+    CHECK(textureOnUnit(only[0], 5) == nullptr);
+    REQUIRE(textureOnUnit(only[0], 6) != nullptr);
+    CHECK(extendedSlot(textureOnUnit(only[0], 6)) == 1);
+
+    auto skipped = fixture.load("gltfSkipImagery");
+    CHECK(textureOnUnit(skipped[0], 6) == nullptr);
+}
+
+// A sensor texture whose index names no texture, or whose image cannot be read, leaves its unit empty; the model
+// still loads with its other maps.
+TEST_CASE("glTF sensor textures that cannot load leave their units empty", "[pbr][gltf]")
+{
+    GLTFFixture fixture;
+    Util::Json::Value missing(Util::Json::objectValue);
+    missing["uri"] = osgDB::convertFileNameToUnixStyle(fixture.path + ".missing.png");
+    fixture.json["images"].append(missing);
+    Util::Json::Value unreadable(Util::Json::objectValue);
+    unreadable["source"] = 1;
+    fixture.json["textures"].append(unreadable);
+    auto& sensors = fixture.json["materials"][0u]["extras"]["sensorTextures"];
+    sensors["emat2"]["index"] = 7;
+    sensors["emat3"]["index"] = 1;
+    auto geometries = fixture.load();
+    CHECK(textureOnUnit(geometries[0], 5) == nullptr);
+    CHECK(textureOnUnit(geometries[0], 6) == nullptr);
+    CHECK(material(geometries[0])->albedo.valid());
 }
 
 TEST_CASE("glTF factor-only and plain materials preserve their defaults", "[pbr][gltf]")

@@ -16,7 +16,8 @@
  *          +- MatrixTransform | Group (one per glTF node, named after the node)
  *          |    +- Geode (one per mesh, shared by every node that references the mesh)
  *          |         +- Geometry (one per primitive; PBRTexture bound with install():
- *          |                      descriptor on unit 0, maps on the standard units)
+ *          |                      descriptor on unit 0, maps on the standard units;
+ *          |                      material extras.sensorTextures on units 5 and 6)
  *          +- InstancedExternalNode (one per distinct external asset file and
  *                                   winding parity, glTF 2.1 externalAssets)
  *
@@ -43,6 +44,11 @@
  * and turn OE_LIGHTING off on their primitives (or once in the shared state of
  * a model that is entirely unlit), so they draw base color times vertex color
  * with no scene lighting; their primitives get no generated normals.
+ *
+ * The texture references in a material's extras.sensorTextures (keys listed
+ * in sensorTextureKeys) load as linear textures tagged with Chonk's extended
+ * material slots 0 and 1, for applications to sample through Chonk; osgEarth
+ * does not shade with them.
  *
  * Known limitations: every PBR map samples TEXCOORD_0 (texCoord indices and
  * KHR_texture_transform are ignored); normal maps are sampled as authored
@@ -88,6 +94,8 @@
 #include <osgDB/Registry>
 #include <osgUtil/SmoothingVisitor>
 
+#include <osgEarth/Chonk>
+#include <osgEarth/Config>
 #include <osgEarth/ExternalNode>
 #include <osgEarth/GLUtils>
 #include <osgEarth/InstanceBuilder>
@@ -675,6 +683,8 @@ public:
             _meshes.resize(_data->meshes_count);
             _materials.resize(_data->materials_count);
             _materialsBuilt.assign(_data->materials_count, 0);
+            _sensorTextures.resize(_data->materials_count);
+            _sensorTexturesBuilt.assign(_data->materials_count, 0);
             _images.resize(_data->images_count);
             _imagesTried.assign(_data->images_count, 0);
             _imageURIs.resize(_data->images_count);
@@ -807,6 +817,16 @@ public:
             osg::ref_ptr<osg::PrimitiveSet> primitive;
         };
 
+        //! The material extras.sensorTextures keys; each one's position is the Chonk extended material slot it fills.
+        static constexpr std::array<const char*, 2> sensorTextureKeys = { "emat2", "emat3" };
+
+        //! A material's sensor textures, by Chonk extended material slot; null where the material names none.
+        using SensorTextures = std::array<osg::ref_ptr<osg::Texture2D>, sensorTextureKeys.size()>;
+
+        //! Unit of slot 0's sensor texture, the first after the standard PBRTexture units. Chonk finds these
+        //! textures by their slot hint, whatever their unit.
+        static constexpr unsigned firstSensorTextureUnit = osgEarth::PBRTexture::OCCLUSION_UNIT + 1;
+
         const cgltf_data* _data;
         const std::string& _referrer;
         const osgDB::Options* _options;
@@ -819,6 +839,8 @@ public:
         std::vector<osg::ref_ptr<osg::Node>> _meshes;             // per mesh (non-instanced)
         std::vector<osg::ref_ptr<osgEarth::PBRTexture>> _materials; // per material
         std::vector<char> _materialsBuilt;
+        std::vector<SensorTextures> _sensorTextures;              // per material
+        std::vector<char> _sensorTexturesBuilt;
         std::vector<osg::ref_ptr<osg::Image>> _images;            // per image
         std::vector<char> _imagesTried;
         std::vector<std::string> _imageURIs;                      // resolved external image URIs
@@ -1482,6 +1504,11 @@ public:
                     textures->install(stateSet, true);
                     bound = true;
                 }
+
+                const SensorTextures& sensors = sensorTextures(material);
+                for (unsigned slot = 0; slot < sensors.size(); ++slot)
+                    if (sensors[slot].valid())
+                        stateSet->setTextureAttribute(firstSensorTextureUnit + slot, sensors[slot].get());
             }
 
             if (material.alpha_mode == cgltf_alpha_mode_blend)
@@ -1702,7 +1729,61 @@ public:
             return result;
         }
 
-        //! Applies the glTF sampler and color space to a texture created by PBRTexture.
+        /**
+         * The textures a material's extras.sensorTextures names, built once per material so every primitive that
+         * uses it shares the same objects: Chonk keys its texture arena on the osg::Texture pointer. They hold
+         * material weights, not color, so they are linear and skip texture preparation. A bad entry warns and
+         * leaves its slot empty; it never fails the model.
+         */
+        const SensorTextures& sensorTextures(const cgltf_material& material)
+        {
+            const cgltf_size index = cgltf_material_index(_data, &material);
+            SensorTextures& result = _sensorTextures[index];
+            if (_sensorTexturesBuilt[index] || !material.extras.data) return result;
+            _sensorTexturesBuilt[index] = 1;
+
+            osgEarth::Config extras;
+            extras.fromJSON(material.extras.data);
+            // fromJSON makes a lone top-level member the root itself rather than its child.
+            const osgEarth::Config* sensors = extras.key() == "sensorTextures" ? &extras : extras.child_ptr("sensorTextures");
+            if (!sensors) return result;
+
+            const char* name = material.name ? material.name : "";
+            for (unsigned slot = 0; slot < sensorTextureKeys.size(); ++slot)
+            {
+                const osgEarth::Config* entry = sensors->child_ptr(sensorTextureKeys[slot]);
+                if (!entry) continue;
+
+                const int texture = entry->value("index", -1);
+                if (texture < 0 || static_cast<cgltf_size>(texture) >= _data->textures_count)
+                {
+                    OE_WARN << LC << "Material \"" << name << "\": sensor texture " << sensorTextureKeys[slot]
+                        << " index \"" << entry->value("index") << "\" names no texture" << std::endl;
+                    continue;
+                }
+
+                // textureImage reports a failed Basis image as a model error; here it only empties the slot.
+                std::string imageError;
+                std::swap(imageError, error);
+                osg::ref_ptr<osg::Image> image = textureImage(&_data->textures[texture]);
+                std::swap(imageError, error);
+                if (!image.valid())
+                {
+                    OE_WARN << LC << "Material \"" << name << "\": cannot load sensor texture " << sensorTextureKeys[slot]
+                        << (imageError.empty() ? "" : ": ") << imageError << std::endl;
+                    continue;
+                }
+
+                osg::ref_ptr<osg::Texture2D> sensor = new osg::Texture2D(image.get());
+                configureTexture(sensor.get(), &_data->textures[texture], false);
+                sensor->setUserValue(CHONK_HINT_EXTENDED_MATERIAL_SLOT, static_cast<int>(slot));
+                osgEarth::ShaderGenerator::setIgnoreHint(sensor.get(), true);
+                result[slot] = sensor;
+            }
+            return result;
+        }
+
+        //! Applies the glTF sampler and color space to a material texture (a PBRTexture map or a sensor texture).
         static void configureTexture(osg::Texture* texture, const cgltf_texture* source, bool srgb)
         {
             if (!texture) return;

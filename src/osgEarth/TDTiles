@@ -131,7 +131,10 @@ namespace osgEarth { namespace Contrib { namespace ThreeDTiles
     class OSGEARTH_EXPORT ThreeDTilesetContentNode : public osg::Group
     {
     public:
-        ThreeDTilesetContentNode(ThreeDTilesetNode* tilesetNode, Tileset* tileset, osgDB::Options* options);
+        //! parentToWorld is the frame the tileset is placed in: the tile-to-world transform of the tile that
+        //! references it as external content, or identity for a top-level tileset.
+        ThreeDTilesetContentNode(ThreeDTilesetNode* tilesetNode, Tileset* tileset, osgDB::Options* options,
+            const osg::Matrixd& parentToWorld = osg::Matrixd());
 
         ThreeDTileNode* getTileNode();
 
@@ -148,7 +151,10 @@ namespace osgEarth { namespace Contrib { namespace ThreeDTiles
     class OSGEARTH_EXPORT ThreeDTileNode : public osg::MatrixTransform, public LoadableNode
     {
     public:
-        ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool immediateLoad, osgDB::Options* options);
+        //! parentToWorld is the parent tile's accumulated tile-to-world transform (identity for a top-level root).
+        //! Region bounding volumes are in world coordinates, so the tile needs it to place them in its own frame.
+        ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool immediateLoad, osgDB::Options* options,
+            const osg::Matrixd& parentToWorld = osg::Matrixd());
         osg::BoundingSphere computeBound() const;
 
         //! True when the tile record names content to load. Fixed at construction, so it's cheap to call from cull.
@@ -331,7 +337,12 @@ namespace osgEarth { namespace Contrib { namespace ThreeDTiles
         //! tiles near the center of the view.
         double computeLoadPriority(const osg::Matrixd& modelView, double error) const;
 
+        // This tile's transform concatenated with all of its ancestors' (through the tiles that reference
+        // external tilesets): the frame the cull is in while it traverses this tile, relative to world.
+        osg::Matrixd _tileToWorld;
+
         osg::BoundingBoxd _boundingBox;
+        // Maps _boundingBox into the tile's frame (despite the name, which predates tile transforms).
         osg::Matrixd _boundingBoxLocalToWorld;
 
         // Bounding sphere in the tile's (content) coordinate frame, in double precision for ECEF tiles.

@@ -189,6 +189,23 @@ namespace
         }
         return false;
     }
+
+    // Maps a sphere through a matrix the way osg::Transform::computeBound does: the center maps exactly and the
+    // radius becomes the farthest of the three mapped axis points, so it still encloses the sphere under scaling.
+    osg::BoundingSphered transformSphere(const osg::BoundingSphered& sphere, const osg::Matrixd& m)
+    {
+        if (!sphere.valid())
+            return sphere;
+        const osg::Vec3d center = sphere.center() * m;
+        double radius2 = 0.0;
+        for (int i = 0; i < 3; ++i)
+        {
+            osg::Vec3d axis = sphere.center();
+            axis[i] += sphere.radius();
+            radius2 = std::max(radius2, (axis * m - center).length2());
+        }
+        return osg::BoundingSphered(center, sqrt(radius2));
+    }
 }
 
 
@@ -637,10 +654,13 @@ namespace
 {
     struct LoadTilesetOperation
     {
-        LoadTilesetOperation(ThreeDTilesetNode* parentTileset, const URI& uri, osgDB::Options* options) :
+        // parentToWorld is the tile-to-world transform of the tile referencing the tileset; its root goes there.
+        LoadTilesetOperation(ThreeDTilesetNode* parentTileset, const URI& uri, osgDB::Options* options,
+            const osg::Matrixd& parentToWorld) :
             _uri(uri),
             _options(options),
-            _parentTileset(parentTileset)
+            _parentTileset(parentTileset),
+            _parentToWorld(parentToWorld)
         {
             // Get the currently active request layer and reuse it when the operator actually occurs, which will probably be on a different thread.
             _requestLayer = NetworkMonitor::getRequestLayer();
@@ -661,9 +681,14 @@ namespace
                 // load the tile set:
                 ReadResult rr = _uri.readString(_options.get(), progress);
 
+                // A canceled read is a stale request dropped on purpose (see cancelStaleRequests), not an error.
+                if (rr.code() == ReadResult::RESULT_CANCELED)
+                    return nullptr;
+
                 if (rr.failed())
                 {
-                    OE_WARN << "Fail to read tileset \"" << _uri.full() << ": " << rr.errorDetail() << std::endl;
+                    OE_WARN << LC << "Failed to read tileset \"" << _uri.full() << "\": " << rr.errorDetail()
+                        << std::endl;
                 }
 
                 osg::ref_ptr<Tileset> tileset = Tileset::create(rr.getString(), _uri.full());
@@ -672,7 +697,8 @@ namespace
                     if (progress && progress->canceled())
                         return nullptr;
 
-                    tilesetNode = new ThreeDTilesetContentNode(parentTileset.get(), tileset.get(), _options.get());
+                    tilesetNode = new ThreeDTilesetContentNode(
+                        parentTileset.get(), tileset.get(), _options.get(), _parentToWorld);
                 }
             }
 
@@ -681,6 +707,7 @@ namespace
 
         osg::ref_ptr< osgDB::Options > _options;
         osg::observer_ptr<ThreeDTilesetNode> _parentTileset;
+        osg::Matrixd _parentToWorld;
         URI _uri;
         std::string _requestLayer;
     };
@@ -737,9 +764,10 @@ namespace
     osg::ref_ptr<osg::Node> readTilesetSync(
         ThreeDTilesetNode* parentTileset,
         const URI& uri,
-        osgDB::Options* options)
+        osgDB::Options* options,
+        const osg::Matrixd& parentToWorld)
     {
-        LoadTilesetOperation operation(parentTileset, uri, options);
+        LoadTilesetOperation operation(parentTileset, uri, options, parentToWorld);
         return operation.loadTileSet(nullptr);
     }
 
@@ -747,11 +775,12 @@ namespace
         ThreeDTilesetNode* parentTileset,
         const URI& uri,
         osgDB::Options* options,
+        const osg::Matrixd& parentToWorld,
         osg::observer_ptr<ICO> ico,
         std::shared_ptr<void> slot)
     {
         std::shared_ptr<LoadTilesetOperation> operation = std::make_shared<LoadTilesetOperation>(
-            parentTileset, uri, options);
+            parentTileset, uri, options, parentToWorld);
 
         auto load = [operation](ProgressCallback* progress)
         {
@@ -795,7 +824,8 @@ namespace
     }
 }
 
-ThreeDTileNode::ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool immediateLoad, osgDB::Options* options) :
+ThreeDTileNode::ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool immediateLoad, osgDB::Options* options,
+    const osg::Matrixd& parentToWorld) :
     _tileset(tileset),
     _tile(tile),
     _requestedContent(false),
@@ -835,6 +865,9 @@ ThreeDTileNode::ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool imme
         setMatrix(tile->transform().get());
     }
 
+    // Tile transforms concatenate down the tree (OSG matrices transform row vectors: tile, then parent).
+    _tileToWorld = getMatrix() * parentToWorld;
+
     if (tile->refine().isSet())
     {
         _refine = *tile->refine();
@@ -852,7 +885,7 @@ ThreeDTileNode::ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool imme
 
         if (osgEarth::Strings::endsWith(_tile->content()->uri()->base(), ".json"))
         {
-            _content = readTilesetSync(_tileset, uri, options).get();
+            _content = readTilesetSync(_tileset, uri, options, _tileToWorld).get();
         }
         else
         {
@@ -873,7 +906,8 @@ ThreeDTileNode::ThreeDTileNode(ThreeDTilesetNode* tileset, Tile* tile, bool imme
         _children = new osg::Group;
         for (unsigned int i = 0; i < _tile->children().size(); ++i)
         {
-            ThreeDTileNode* child = new ThreeDTileNode(_tileset, _tile->children()[i].get(), false, _options.get());
+            ThreeDTileNode* child = new ThreeDTileNode(
+                _tileset, _tile->children()[i].get(), false, _options.get(), _tileToWorld);
             child->setParentTile(this);
             _children->addChild(child);
         }
@@ -932,10 +966,15 @@ void ThreeDTileNode::computeBoundingVolume()
             osg::RadiansToDegrees(region.xMax()),
             osg::RadiansToDegrees(region.yMax()));
 
+        // A region is in world coordinates whatever the tile transforms are, while the cull measures the tile in
+        // its own frame (its transform and all of its ancestors'), so map the region from world into that frame.
+        const osg::Matrixd worldToTile = osg::Matrixd::inverse(_tileToWorld);
+
         // For really large bounding regions just use the bounding sphere to avoid transformation issues.
         if (extent.width() >= 5.0 || extent.height() >= 5.0)
         {
-            _localBoundingSphere = extent.createWorldBoundingSphere(region.zMin(), region.zMax());
+            _localBoundingSphere = transformSphere(
+                extent.createWorldBoundingSphere(region.zMin(), region.zMax()), worldToTile);
             return;
         }
 
@@ -962,11 +1001,8 @@ void ThreeDTileNode::computeBoundingVolume()
             }
         }
 
-        // Bounding region culling and display are supposed to ignore the matrix transform of the tile, but b/c of the nested
-        // nature of the ThreeDTileNode class the MatrixTransform is going to be applied already by the time
-        // that the bounding box culling code and display occur.  We multiply the localToWorld of the bounding box by the
-        // inverse transform matrix to undo any tranformation done by the tile transform when displaying or using the bounding volume for culling.
-        _boundingBoxLocalToWorld = getInverseMatrix() * localToWorld;
+        // The box is in the region's own tangent frame: take it to world, then into the tile's frame.
+        _boundingBoxLocalToWorld = localToWorld * worldToTile;
         _boundingBox = bb;
     }
     else if (volume.orientedBox().isSet())
@@ -1151,6 +1187,13 @@ void ThreeDTileNode::createDebugBounds()
 
 osg::BoundingSphere ThreeDTileNode::computeBound() const
 {
+    // The bound is in the parent's frame. A region's sphere has already been placed in this tile's frame (see
+    // computeBoundingVolume), so take it through this tile's transform as for any other child of a transform.
+    if (_tile->boundingVolume()->region().isSet())
+    {
+        const osg::BoundingSphered bound = transformSphere(_localBoundingSphere, getMatrix());
+        return osg::BoundingSphere(bound.center(), bound.radius());
+    }
     return _tile->getBoundingSphere();
 }
 
@@ -1235,7 +1278,7 @@ bool ThreeDTileNode::requestContent(ICO* ico)
     {
         // "json" extension = external tileset:
         NetworkMonitor::ScopedRequestLayer layerRequest(_tileset->getOwnerName());
-        _contentFuture = readTilesetAsync(_tileset, uri, _options.get(), ico, slot);
+        _contentFuture = readTilesetAsync(_tileset, uri, _options.get(), _tileToWorld, ico, slot);
     }
     else
     {
@@ -2115,7 +2158,8 @@ void ThreeDTilesetNode::traverse(osg::NodeVisitor& nv)
     osg::Group::traverse(nv);
 }
 
-ThreeDTilesetContentNode::ThreeDTilesetContentNode(ThreeDTilesetNode* tilesetNode, Tileset* tileset, osgDB::Options* options) :
+ThreeDTilesetContentNode::ThreeDTilesetContentNode(ThreeDTilesetNode* tilesetNode, Tileset* tileset,
+    osgDB::Options* options, const osg::Matrixd& parentToWorld) :
     _tilesetNode(tilesetNode),
     _tileset(tileset),
     _options(options),
@@ -2124,7 +2168,7 @@ ThreeDTilesetContentNode::ThreeDTilesetContentNode(ThreeDTilesetNode* tilesetNod
     // Set up the root tile.
     if (tileset->root().valid())
     {
-        _tileNode = new ThreeDTileNode(_tilesetNode, tileset->root().get(), true, _options.get());
+        _tileNode = new ThreeDTileNode(_tilesetNode, tileset->root().get(), true, _options.get(), parentToWorld);
         addChild(_tileNode);
     }
 }

@@ -36,9 +36,15 @@
  *
  * Supported extensions: KHR_mesh_quantization, KHR_texture_basisu,
  * EXT_texture_webp, EXT_meshopt_compression, EXT_mesh_gpu_instancing,
- * KHR_materials_unlit, KHR_draco_mesh_compression (when built with Draco),
- * and the glTF 2.1 core externalAssets / files properties. Skins,
- * animations, morph targets, cameras and lights are ignored.
+ * KHR_materials_unlit, KHR_texture_transform, KHR_draco_mesh_compression
+ * (when built with Draco), and the glTF 2.1 core externalAssets / files
+ * properties. Skins, animations, morph targets, cameras and lights are ignored.
+ *
+ * OPAQUE materials ignore alpha, as glTF requires: their base color factor
+ * and vertex colors get alpha 1, and their base color image loses its alpha
+ * (RGBA8 alpha is set to 255, BC3 becomes BC1). Renderers would otherwise
+ * blend or cut out by an alpha the model uses for something else; Chonk
+ * alpha-tests every texture that has alpha.
  *
  * Unlit materials (KHR_materials_unlit) bind only their base color texture
  * and turn OE_LIGHTING off on their primitives (or once in the shared state of
@@ -50,8 +56,9 @@
  * material slots 0 and 1, for applications to sample through Chonk; osgEarth
  * does not shade with them.
  *
- * Known limitations: every PBR map samples TEXCOORD_0 (texCoord indices and
- * KHR_texture_transform are ignored); normal maps are sampled as authored
+ * Known limitations: every PBR map samples TEXCOORD_0 (texCoord indices are
+ * ignored), with the KHR_texture_transform of the material's first texture,
+ * base color first, baked into it; normal maps are sampled as authored
  * (no normalTexture.scale); metallic/roughness factors written with their
  * default value of 1 behave as if absent; external asset files must be
  * separate glTF/GLB files (no bufferView-embedded files or aliases); and a
@@ -110,7 +117,9 @@
 #include <osgEarth/URI>
 #include <osgEarth/VertexCompression>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <sstream>
@@ -373,7 +382,7 @@ public:
                 }
                 if (std::strcmp(name, "KHR_mesh_quantization") == 0 || std::strcmp(name, "KHR_texture_basisu") == 0 ||
                     std::strcmp(name, "EXT_texture_webp") == 0 || std::strcmp(name, "EXT_mesh_gpu_instancing") == 0 ||
-                    std::strcmp(name, "KHR_materials_unlit") == 0)
+                    std::strcmp(name, "KHR_materials_unlit") == 0 || std::strcmp(name, "KHR_texture_transform") == 0)
                     continue;
                 OE_WARN << LC << location << " requires the unsupported extension " << name << "; loading it anyway" << std::endl;
             }
@@ -843,6 +852,7 @@ public:
         std::vector<char> _sensorTexturesBuilt;
         std::vector<osg::ref_ptr<osg::Image>> _images;            // per image
         std::vector<char> _imagesTried;
+        std::unordered_map<const osg::Image*, osg::ref_ptr<osg::Image>> _opaqueImages; // see opaqueImage
         std::vector<std::string> _imageURIs;                      // resolved external image URIs
         std::vector<char> _imageURIsResolved;
         std::vector<std::string> _fileNames;                      // resolved external asset files
@@ -1131,6 +1141,13 @@ public:
                 return;
             }
 
+            if (primitive.material && arrays.texcoord[0].valid())
+                if (const cgltf_texture_transform* transform = textureTransform(*primitive.material))
+                    arrays.texcoord[0] = transformTexCoords(*arrays.texcoord[0], *transform);
+            // A primitive without a material uses the default material, which is OPAQUE.
+            if (arrays.color.valid() && (!primitive.material || primitive.material->alpha_mode == cgltf_alpha_mode_opaque))
+                arrays.color = opaqueColors(arrays.color.get());
+
             geometry->setVertexArray(arrays.position.get());
             if (arrays.normal.valid()) geometry->setNormalArray(arrays.normal.get(), osg::Array::BIND_PER_VERTEX);
             if (arrays.texcoord[0].valid()) geometry->setTexCoordArray(0, arrays.texcoord[0].get());
@@ -1191,6 +1208,56 @@ public:
             if (mode == GL_TRIANGLES) return count - count % 3;
             if (mode == GL_LINES) return count - count % 2;
             return count;
+        }
+
+        //! The KHR_texture_transform of the material's first bound texture (base color, normal, metallic-roughness,
+        //! occlusion), or null. Every map samples one UV set, so that one transform serves them all.
+        static const cgltf_texture_transform* textureTransform(const cgltf_material& material)
+        {
+            const cgltf_texture_view* views[] = {
+                &material.pbr_metallic_roughness.base_color_texture, &material.normal_texture,
+                &material.pbr_metallic_roughness.metallic_roughness_texture, &material.occlusion_texture };
+            for (const cgltf_texture_view* view : views)
+                if (view->texture)
+                    return view->has_transform ? &view->transform : nullptr;
+            return nullptr;
+        }
+
+        //! A copy of uvs mapped as KHR_texture_transform specifies: scale, then rotate counter-clockwise, then offset.
+        //! Copies because texcoord arrays are cached per accessor and may be shared with other materials' primitives.
+        static osg::ref_ptr<osg::Vec2Array> transformTexCoords(const osg::Vec2Array& uvs, const cgltf_texture_transform& t)
+        {
+            const float c = std::cos(t.rotation), s = std::sin(t.rotation);
+            osg::ref_ptr<osg::Vec2Array> result = new osg::Vec2Array(uvs.size());
+            for (std::size_t i = 0; i < uvs.size(); ++i)
+            {
+                const float u = uvs[i].x() * t.scale[0], v = uvs[i].y() * t.scale[1];
+                (*result)[i].set(c * u - s * v + t.offset[0], s * u + c * v + t.offset[1]);
+            }
+            return result;
+        }
+
+        //! Vertex colors with alpha 1, for an OPAQUE material. Returns the input when it is already opaque; otherwise
+        //! a copy, since color arrays are cached per accessor and may be shared with other materials' primitives.
+        static osg::ref_ptr<osg::Array> opaqueColors(osg::Array* colors)
+        {
+            if (auto* bytes = dynamic_cast<osg::Vec4ubArray*>(colors))
+            {
+                if (std::all_of(bytes->begin(), bytes->end(), [](const osg::Vec4ub& c) { return c.a() == 255; }))
+                    return colors;
+                osg::ref_ptr<osg::Vec4ubArray> result = new osg::Vec4ubArray(*bytes, osg::CopyOp::DEEP_COPY_ALL);
+                for (auto& c : *result) c.a() = 255;
+                return result;
+            }
+            if (auto* floats = dynamic_cast<osg::Vec4Array*>(colors))
+            {
+                if (std::all_of(floats->begin(), floats->end(), [](const osg::Vec4& c) { return c.a() == 1.0f; }))
+                    return colors;
+                osg::ref_ptr<osg::Vec4Array> result = new osg::Vec4Array(*floats, osg::CopyOp::DEEP_COPY_ALL);
+                for (auto& c : *result) c.a() = 1.0f;
+                return result;
+            }
+            return colors;
         }
 
         //! Copies indices into a DrawElements set and rejects any that exceed the vertex count.
@@ -1490,7 +1557,8 @@ public:
             if (material.has_pbr_metallic_roughness)
             {
                 const cgltf_float* factor = material.pbr_metallic_roughness.base_color_factor;
-                baseColor.set(factor[0], factor[1], factor[2], factor[3]);
+                baseColor.set(factor[0], factor[1], factor[2],
+                    material.alpha_mode == cgltf_alpha_mode_opaque ? 1.0f : factor[3]);
             }
 
             bool bound = false;
@@ -1609,7 +1677,8 @@ public:
             const bool maps = usesPBRMaps(material);
             std::ostringstream key;
             key.precision(9);
-            key << "gltf-pbr-v3:" << _flags.prepareTextures << ':' << maps << ':' << _basisRequired << ':';
+            key << "gltf-pbr-v3:" << _flags.prepareTextures << ':' << maps << ':' << _basisRequired << ':'
+                << (material.alpha_mode == cgltf_alpha_mode_opaque) << ':';
             if (_options) key << _options->getPluginStringData("BASIS_FORMAT");
             const cgltf_pbr_metallic_roughness& pbr = material.pbr_metallic_roughness;
             const cgltf_texture* textures[] = {
@@ -1682,6 +1751,8 @@ public:
             osgEarth::PBRMaterial description;
             description.name() = material.name ? material.name : "";
             description.colorImage = textureImage(colorTexture);
+            if (description.colorImage.valid() && material.alpha_mode == cgltf_alpha_mode_opaque)
+                description.colorImage = opaqueImage(description.colorImage.get());
             if (!description.colorImage.valid())
             {
                 description.colorImage = new osg::Image();
@@ -1888,6 +1959,100 @@ public:
                 _images[index] = result;
             }
             return result;
+        }
+
+        /**
+         * The image with alpha 1 everywhere, for the base color of an OPAQUE material, made once per document. The
+         * decoded image is left alone, since other materials may use its alpha. RGBA8 keeps its layout with alpha set
+         * to 255; BC3 becomes BC1 (half the size) and RGBA BC1 becomes RGB BC1. Other formats are returned unchanged:
+         * the decoders here produce only these with alpha.
+         */
+        osg::ref_ptr<osg::Image> opaqueImage(osg::Image* image)
+        {
+            auto& result = _opaqueImages[image];
+            if (result.valid()) return result;
+
+            const GLenum format = image->getPixelFormat();
+            if (format == GL_RGBA && image->getDataType() == GL_UNSIGNED_BYTE)
+            {
+                // Four-byte pixels leave no row padding, so every fourth byte of every level is an alpha.
+                // An image that is already opaque is used as it is.
+                const unsigned int size = image->getTotalSizeInBytesIncludingMipmaps();
+                const unsigned char* source = image->data();
+                unsigned int i = 3;
+                while (i < size && source[i] == 255) i += 4;
+                if (i < size)
+                {
+                    result = new osg::Image(*image, osg::CopyOp::DEEP_COPY_ALL);
+                    unsigned char* data = result->data();
+                    for (; i < size; i += 4)
+                        data[i] = 255;
+                }
+                else result = image;
+            }
+            else if (format == GL_COMPRESSED_RGBA_S3TC_DXT1_EXT)
+            {
+                // The same blocks; read as RGB, the transparent index of three-color blocks decodes as black.
+                result = new osg::Image(*image, osg::CopyOp::DEEP_COPY_ALL);
+                result->setPixelFormat(GL_COMPRESSED_RGB_S3TC_DXT1_EXT);
+                result->setInternalTextureFormat(GL_COMPRESSED_RGB_S3TC_DXT1_EXT);
+            }
+            else if (format == GL_COMPRESSED_RGBA_S3TC_DXT5_EXT)
+            {
+                // Mip levels are contiguous 16-byte BC3 blocks; each keeps its 8-byte color half as a BC1 block.
+                std::size_t blocks = 0;
+                osg::Image::MipmapDataType offsets;
+                for (unsigned int level = 0, s = image->s(), t = image->t(); level < image->getNumMipmapLevels();
+                     ++level, s = std::max(1u, s / 2), t = std::max(1u, t / 2))
+                {
+                    if (level > 0) offsets.push_back(static_cast<unsigned int>(blocks * 8));
+                    blocks += ((s + 3) / 4) * ((t + 3) / 4);
+                }
+                unsigned char* data = new unsigned char[blocks * 8];
+                const unsigned char* source = image->data();
+                for (std::size_t i = 0; i < blocks; ++i)
+                    bc3ColorToBC1(source + i * 16 + 8, data + i * 8);
+
+                result = new osg::Image();
+                result->setImage(image->s(), image->t(), image->r(), GL_COMPRESSED_RGB_S3TC_DXT1_EXT,
+                    GL_COMPRESSED_RGB_S3TC_DXT1_EXT, GL_UNSIGNED_BYTE, data, osg::Image::USE_NEW_DELETE, 1);
+                result->setMipmapLevels(offsets);
+                result->setOrigin(image->getOrigin());
+                result->setFileName(image->getFileName());
+                result->setName(image->getName());
+            }
+            else
+            {
+                result = image;
+            }
+            return result;
+        }
+
+        /**
+         * Rewrites a BC3 color block as a BC1 block that decodes to the same colors. BC3 color blocks always use the
+         * four-color palette, which BC1 selects only when color0 > color1: smaller-first endpoints are swapped (which
+         * swaps palette entries 0/1 and 2/3, so every 2-bit index flips its low bit), and equal endpoints, whose
+         * palette is a single color, index entry 0 everywhere.
+         */
+        static void bc3ColorToBC1(const unsigned char* in, unsigned char* out)
+        {
+            unsigned int c0 = in[0] | (in[1] << 8), c1 = in[2] | (in[3] << 8);
+            uint32_t indices = uint32_t(in[4]) | (uint32_t(in[5]) << 8) | (uint32_t(in[6]) << 16) | (uint32_t(in[7]) << 24);
+            if (c0 < c1)
+            {
+                std::swap(c0, c1);
+                indices ^= 0x55555555u;
+            }
+            else if (c0 == c1)
+            {
+                indices = 0u;
+            }
+            const unsigned char block[8] = {
+                static_cast<unsigned char>(c0), static_cast<unsigned char>(c0 >> 8),
+                static_cast<unsigned char>(c1), static_cast<unsigned char>(c1 >> 8),
+                static_cast<unsigned char>(indices), static_cast<unsigned char>(indices >> 8),
+                static_cast<unsigned char>(indices >> 16), static_cast<unsigned char>(indices >> 24) };
+            std::memcpy(out, block, 8);
         }
 
         static bool isKTX2(const void* bytes, std::size_t size)

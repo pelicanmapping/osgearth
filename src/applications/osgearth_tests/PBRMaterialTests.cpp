@@ -413,8 +413,10 @@ TEST_CASE("glTF unlit materials bind base color only and disable lighting", "[pb
     REQUIRE(standalone->getUniform("oe_pbr_texture_flags")->get(flags));
     REQUIRE(flags == 0);
     REQUIRE(standalone->getUniform("oe_pbr_texture_layoutAndFactors") != nullptr);
-    // Base color alone is the same texture gltfSkipPBRTextures builds, so they share.
-    REQUIRE(texture == material(skipped[0]));
+    // Base color alone is the same texture gltfSkipPBRTextures builds, so they share when their alpha modes agree.
+    // The earlier load's material was OPAQUE, which drops the base color's alpha, so it has a texture of its own.
+    REQUIRE(texture == material(fixture.load("gltfSkipPBRTextures")[0]));
+    REQUIRE(texture != material(skipped[0]));
 
     REQUIRE(state->getMode(GL_BLEND) == osg::StateAttribute::ON);
     REQUIRE(state->getRenderingHint() == osg::StateSet::TRANSPARENT_BIN);

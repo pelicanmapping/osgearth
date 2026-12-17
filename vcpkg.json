@@ -31,6 +31,7 @@
     "slughorn",
     "sqlite3",
     "spdlog",
+    "spz",
     "meshoptimizer",
     {
       "name": "aws-sdk-cpp",

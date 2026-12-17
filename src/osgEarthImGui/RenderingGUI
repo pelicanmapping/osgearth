@@ -244,6 +244,26 @@ namespace osgEarth
         // The viewer may be stack-owned. Its reference-counted update queue can be locked during panel teardown.
         osg::observer_ptr<osg::OperationQueue> _overdrawUpdates;
 
+        //! Edits the view's inherited uniforms for both standalone models and streamed splat tiles.
+        void drawSplatControls(osg::RenderInfo& ri)
+        {
+            if (!ImGui::TreeNode("Gaussian splats")) return;
+            auto* ss = stateset(ri);
+            const auto mode = osg::StateAttribute::ON | osg::StateAttribute::OVERRIDE;
+            float scale = 1.0f, opacity = 1.0f;
+            int degree = 3;
+            if (auto* u = ss->getUniform("oe_splat_scale")) u->get(scale);
+            if (auto* u = ss->getUniform("oe_splat_opacity")) u->get(opacity);
+            if (auto* u = ss->getUniform("oe_splat_maxDegree")) u->get(degree);
+            if (ImGui::SliderFloat("Footprint scale", &scale, 0.05f, 2.0f, "%.2fx"))
+                ss->addUniform(new osg::Uniform("oe_splat_scale", scale), mode);
+            if (ImGui::SliderFloat("Opacity", &opacity, 0.0f, 1.0f))
+                ss->addUniform(new osg::Uniform("oe_splat_opacity", opacity), mode);
+            if (ImGui::SliderInt("SH degree", &degree, 0, 3))
+                ss->addUniform(new osg::Uniform("oe_splat_maxDegree", degree), mode);
+            ImGui::TreePop();
+        }
+
         // Queue camera graph edits on the update traversal, including teardown when the panel goes away.
         void stopOverdraw()
         {
@@ -319,8 +339,13 @@ namespace osgEarth
 
             if (!_mapNode.valid())
                 _sseControls.reset();
-            if (!findNodeOrHide(_mapNode, ri))
+            if (!findNode(_mapNode, ri))
+            {
+                ImGui::Begin(name(), visible());
+                drawSplatControls(ri);
+                ImGui::End();
                 return;
+            }
 
             if (!_sseControls)
                 _sseControls = ImGuiDetail::ScreenSpaceErrorControls::install(*_mapNode.get());
@@ -356,6 +381,8 @@ namespace osgEarth
                 }
 
                 ImGui::Separator();
+
+                drawSplatControls(ri);
 
                 ImGui::TextColored(ImVec4(1, 1, 0, 1), "Overlays");
                 int m = 0;

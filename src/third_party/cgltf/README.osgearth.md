@@ -15,6 +15,8 @@ those files) with the osgEarth modifications below, each marked in the source.
   writer use the same precision. A 32-bit float rounds the ECEF translation in a
   Google Photorealistic 3D Tiles node matrix by up to 0.25 m. Based on upstream
   PR 239 (https://github.com/jkuhlmann/cgltf/pull/239), which is unmerged.
+- Sparse accessor overrides use the tightly packed element size even when the base
+  vertex attributes are interleaved.
 
 `osgearth_patch.py <upstream cgltf.h> <output cgltf.h> <upstream cgltf_write.h>
 <output cgltf_write.h>` re-applies these modifications to a new upstream release.

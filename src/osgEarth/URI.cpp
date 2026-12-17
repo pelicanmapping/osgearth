@@ -333,7 +333,23 @@ namespace
             input.clear();
             input.seekg(0, std::ios::beg);
 
-            if (gzip)
+            // A byte-addressed container can itself start with a gzip payload (e.g. an SPZ glTF buffer).
+            // Its declared byte length distinguishes this from transport compression around the whole file.
+            bool preserveBytes = false;
+            if (gzip && opt)
+            {
+                const auto size = opt->getPluginStringData("osgEarth.expectedBufferSize");
+                if (!size.empty())
+                {
+                    input.seekg(0, std::ios::end);
+                    const auto length = input.tellg();
+                    const auto expected = osgEarth::as<unsigned long long>(size, 0);
+                    preserveBytes = length >= 0 && static_cast<unsigned long long>(length) >= expected &&
+                        static_cast<unsigned long long>(length) - expected <= 3;
+                    input.seekg(0, std::ios::beg);
+                }
+            }
+            if (gzip && !preserveBytes)
             {
                 osg::ref_ptr<osgDB::BaseCompressor> compressor =
                     osgDB::Registry::instance()->getObjectWrapperManager()->findCompressor("zlib");
@@ -603,6 +619,9 @@ namespace
 
             // check if there's a URI cache in the options.
             URIResultCache* memCache = URIResultCache::from( localOptions.get() );
+            // Cached string objects are keyed only by URI and may contain transparently inflated bytes.
+            if (memCache && !uri.isRemote() && !localOptions->getPluginStringData("osgEarth.expectedBufferSize").empty())
+                memCache = nullptr;
             if (memCache && uri.isRemote())
             {
                 // Decoded objects do not retain all the freshness information of the HTTP response.

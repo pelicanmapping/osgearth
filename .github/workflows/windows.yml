@@ -61,7 +61,14 @@ jobs:
 
     - name: Add NuGet sources
       shell: pwsh
+      env:
+        NUGET_CACHE_TOKEN: ${{ secrets.NUGET_CACHE_TOKEN }}
       run: |
+        if (-not $env:NUGET_CACHE_TOKEN) {
+          Write-Host "NuGet cache token unavailable; building dependencies without the NuGet cache."
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "VCPKG_BINARY_SOURCES=clear"
+          exit 0
+        }
         .$(${{ matrix.VCPKG_WORKSPACE }}/vcpkg/vcpkg fetch nuget) `
           sources add `
           -Source "${{ env.FEED_URL }}" `
@@ -69,8 +76,9 @@ jobs:
           -Name GitHubPackages `
           -UserName "gwaldron" `
           -Password "${{ secrets.NUGET_CACHE_TOKEN }}"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         .$(${{ matrix.VCPKG_WORKSPACE }}/vcpkg/vcpkg fetch nuget) `
-          setapikey "${{ secrets.NUGET_CACHE_TOKEN }}" `
+          setapikey "$env:NUGET_CACHE_TOKEN" `
           -Source "${{ env.FEED_URL }}"
 
     - name: Create Build Environment
@@ -112,14 +120,24 @@ jobs:
       working-directory: ${{ env.OSGEARTH_CI_BUILD_DIR }}
       # Ninja supports compiler launchers; keep MSVC and the existing Release build options.
       run: |
-        cmake "$env:GITHUB_WORKSPACE" -G Ninja `
-          "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" `
-          "-DCMAKE_C_COMPILER_LAUNCHER=sccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache" `
-          "-DOSGEARTH_BUILD_LEGACY_SPLAT_NODEKIT=OFF" "-DOSGEARTH_BUILD_PROCEDURAL_NODEKIT=ON" `
-          "-DOSGEARTH_BUILD_CESIUM_NODEKIT=ON" "-DOSGEARTH_ENABLE_S3=ON" `
-          "-DCESIUM_NATIVE_DIR=C:/cesium-native" "-DCMAKE_BUILD_TYPE=$env:BUILD_TYPE" `
-          "-DCMAKE_TOOLCHAIN_FILE=${{ matrix.VCPKG_WORKSPACE }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
-          "-DVCPKG_MANIFEST_DIR=$env:GITHUB_WORKSPACE" "-DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}"
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+          cmake "$env:GITHUB_WORKSPACE" -G Ninja `
+            "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" `
+            "-DCMAKE_C_COMPILER_LAUNCHER=sccache" "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache" `
+            "-DOSGEARTH_BUILD_LEGACY_SPLAT_NODEKIT=OFF" "-DOSGEARTH_BUILD_PROCEDURAL_NODEKIT=ON" `
+            "-DOSGEARTH_BUILD_CESIUM_NODEKIT=ON" "-DOSGEARTH_ENABLE_S3=ON" `
+            "-DCESIUM_NATIVE_DIR=C:/cesium-native" "-DCMAKE_BUILD_TYPE=$env:BUILD_TYPE" `
+            "-DCMAKE_TOOLCHAIN_FILE=${{ matrix.VCPKG_WORKSPACE }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_MANIFEST_DIR=$env:GITHUB_WORKSPACE" "-DVCPKG_TARGET_TRIPLET=${{ matrix.triplet }}"
+          $configureExitCode = $LASTEXITCODE
+          if ($configureExitCode -eq 0) { break }
+          if ($attempt -eq 2 -or -not (Test-Path vcpkg-manifest-install.log) -or
+              -not (Select-String -Quiet -SimpleMatch "error: Download timed out." vcpkg-manifest-install.log)) {
+            exit $configureExitCode
+          }
+          Write-Warning "vcpkg download timed out; retrying CMake configuration once."
+          Start-Sleep -Seconds 30
+        }
 
     - name: 'Upload cmake configure log artifact'
       uses: actions/upload-artifact@v4
@@ -128,6 +146,7 @@ jobs:
         name: cmake-log
         path: |
           ${{ env.OSGEARTH_CI_BUILD_DIR }}/CMakeCache.txt
+          ${{ env.OSGEARTH_CI_BUILD_DIR }}/vcpkg-manifest-install.log
         retention-days: 1
 
     - name: Build

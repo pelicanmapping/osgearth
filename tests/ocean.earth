@@ -7,10 +7,18 @@ osgEarth Sample - Simple Ocean with surface texture
     <xi:include href="readymap_elevation.xml"/>
 
     <Ocean>
-        <texture>../data/textures/water_modulate.png</texture>
-        <texture_lod>13</texture_lod>
-        <use_bathymetry>false</use_bathymetry>
-        <mask_layer>ocean_mask</mask_layer>        
+        <wave_height>2.5</wave_height>
+        <swell_wavelength>132</swell_wavelength>
+        <min_level>10</min_level>
+        <max_level>19</max_level>
+        <choppy>true</choppy>
+        <choppy_factor>1.0</choppy_factor>
+        <crest_foam_height>0</crest_foam_height>
+        <shore_width>6</shore_width>
+        <detail_strength>0.35</detail_strength>
+        <fft_mix>0.5</fft_mix>
+        <fft_resolution>64</fft_resolution>
+        <fft_choppy>1.0</fft_choppy>
     </Ocean>
     
     <TMSImage name="ocean_mask" shared="true" visible="false">

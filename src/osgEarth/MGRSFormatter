@@ -27,9 +27,8 @@ namespace osgEarth { namespace Util
     /**
      * Formats coordinate data as MGRS.
      *
-     * NOTE: This class does not yet handle the special UTM zone exceptions for
-     *       southwest Norway (zone 32V) and Svalbard (31X, 33X, 35X, 37X).. 
-     *       mainly because I have not found sufficient documentation on them
+     * The special UTM zones for southwest Norway (32V) and Svalbard (31X, 33X, 35X, 37X)
+     * are supported. In the polar regions (UPS) the GZD is a single letter with no zone number.
      *
      * See: http://en.wikipedia.org/wiki/Military_grid_reference_system
      */

@@ -55,9 +55,10 @@ namespace
         "+proj=utm +zone=59 +north +units=m", "+proj=utm +zone=60 +north +units=m"
     };
 
+    // UPS has a scale factor of 0.994 at the pole. (Do not use +lat_ts here, it overrides +k_0.)
     std::string s_polarZoneSpecs[] = {
-        "+proj=stere +lat_ts=90 +lat_0=90 +lon_0=0 +k_0=1 +x_0=0 +y_0=0",   // north
-        "+proj=stere +lat_ts=-90 +lat_0=-90 +lon_0=0 +k_0=1 +x_0=0 +y_0=0"  // south
+        "+proj=stere +lat_0=90 +lon_0=0 +k_0=0.994 +x_0=0 +y_0=0",   // north
+        "+proj=stere +lat_0=-90 +lon_0=0 +k_0=0.994 +x_0=0 +y_0=0"   // south
     };
 }
 
@@ -122,10 +123,12 @@ MGRSFormatter::transform( const GeoPoint& input, MGRSCoord& out ) const
     double latDeg = inputGeo.y();
     double lonDeg = inputGeo.x();
 
-    if ( latDeg >= 84.0 || latDeg <= -80.0 ) // polar projection
+    // wrap the longitude to (-180..180]
+    lonDeg -= 360.0 * ceil((lonDeg-180.0)/360.0);
+
+    if ( latDeg >= 84.0 || latDeg < -80.0 ) // polar projection
     {
         bool isNorth = latDeg > 0.0;
-        zone = 0;
         gzd = isNorth ? (lonDeg < 0.0 ? 'Y' : 'Z') : (lonDeg < 0.0? 'A' : 'B');
 
         osg::ref_ptr<const SpatialReference> ups =
@@ -156,6 +159,9 @@ MGRSFormatter::transform( const GeoPoint& input, MGRSCoord& out ) const
 
         x = (unsigned)(upsCoord.x() - (100000.0*(double)sqXOffset));
         y = (unsigned)(upsCoord.y() - (100000.0*(double)sqYOffset));
+
+        // there is no zone number in the polar regions
+        out.gzd = std::string(1, gzd);
     }
 
     else // UTM
@@ -165,7 +171,20 @@ MGRSFormatter::transform( const GeoPoint& input, MGRSCoord& out ) const
         gzd = GZD_ALPHABET[gzdIndex];
 
         // figure out the UTM zone:
-        zone = (unsigned)floor((lonDeg+180.0)/6.0);   // [0..59]
+        zone = (unsigned)floor((lonDeg+180.0)/6.0) % 60;   // [0..59]; 180 is in the first zone
+
+        // southwest Norway: 32V is extended west to 3E
+        if ( gzd == 'V' && lonDeg >= 3.0 && lonDeg < 6.0 )
+        {
+            zone = 31;
+        }
+
+        // Svalbard: 31X, 33X, 35X and 37X are wider, and 32X, 34X and 36X do not exist
+        else if ( gzd == 'X' && lonDeg >= 0.0 && lonDeg < 42.0 )
+        {
+            zone = lonDeg < 9.0 ? 30 : lonDeg < 21.0 ? 32 : lonDeg < 33.0 ? 34 : 36;
+        }
+
         bool north = latDeg >= 0.0;
 
         // convert the input coordinates to UTM:
@@ -204,6 +223,8 @@ MGRSFormatter::transform( const GeoPoint& input, MGRSCoord& out ) const
             absOffset += 10;
         sqid[1] = UTM_ROW_ALPHABET[absOffset % UTM_ROW_ALPHABET_SIZE];
         y = (unsigned)(utmCoord.y() - (100000.0*(double)sqEquatorOffset));
+
+        out.gzd = Stringify() << (zone+1) << gzd;
     }
 
     if ( (unsigned)_precision > PRECISION_1M )
@@ -212,7 +233,6 @@ MGRSFormatter::transform( const GeoPoint& input, MGRSCoord& out ) const
         y /= (unsigned)_precision;
     }
 
-    out.gzd  = Stringify() << (zone+1) << gzd;
     out.sqid = sqid;
     out.x    = x;
     out.y    = y;

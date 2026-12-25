@@ -1,35 +1,57 @@
 <!--
 osgEarth Sample - Ocean without elevation data
+
+No elevation layer is declared. The Ocean layer must therefore
+run its explicit NoData path: use_bathymetry=false, configured
+depth offshore, waterMask=1, shore steering off (no gradient is
+invented). Stock mask contract: shared_sampler=ocean_mask,
+shared_matrix=ocean_mask_matrix (stock osgEarth names).
+The terrainshader must use #pragma oe_use_shared_layer
+(like tests/shared.earth): a plain uniform sampler2D is
+never bound under NVGL bindless shared layers, texture()
+returns alpha=1, and discardTheOcean discards ALL terrain
+(black land, V77.4 screenshot). The pragma expands to the
+bindless handle under NVGL and to plain uniforms legacy.
 -->
 <map name="Demo: ocean without elevation data">
 
-    <xi:include href="readymap_imagery.xml"/>
-    
-    <Ocean>
-        <color>#123D52FF</color>
-        <max_altitude>1e10</max_altitude>
-        <wave_height>2.5</wave_height>
-        <swell_wavelength>132</swell_wavelength>
-        <fft_mix>0</fft_mix>
-    </Ocean>
-    
+    <TMSImage name="ReadyMap Imagery">
+        <url>https://readymap.org/readymap/tiles/1.0.0/7/</url>
+    </TMSImage>
+
     <TMSImage name="ocean_mask" visible="false" shared="true">
         <url>https://readymap.org/readymap/tiles/1.0.0/2/</url>
         <shared_sampler>ocean_mask</shared_sampler>
         <shared_matrix>ocean_mask_matrix</shared_matrix>
     </TMSImage>
-    
+
+    <Ocean>
+        <color>#1D2C4FFF</color>
+        <max_altitude>1e10</max_altitude>
+        <mask_layer>ocean_mask</mask_layer>
+        <use_bathymetry>false</use_bathymetry>
+        <shader_define>IS_OCEAN</shader_define>
+        <wave_height>2.5</wave_height>
+        <swell_wavelength>132</swell_wavelength>
+        <fft_mix>0</fft_mix>
+        <sea_level>0</sea_level>
+        <min_level>0</min_level>
+        <max_level>99</max_level>
+        <depth>100</depth>
+        <wind_direction>225</wind_direction>
+        <wind_speed>10.3</wind_speed>
+    </Ocean>
+
     <terrainshader>
         <code><![CDATA[
             #version 330
             #pragma vp_entryPoint discardTheOcean
             #pragma vp_location fragment_coloring
             #pragma import_defines(IS_OCEAN)
-            
-            uniform sampler2D ocean_mask;
-            uniform mat4 ocean_mask_matrix;
+
+            #pragma oe_use_shared_layer(ocean_mask, ocean_mask_matrix)
             vec4 oe_layer_tilec;
-            
+
             void discardTheOcean(inout vec4 color) {
               #ifndef IS_OCEAN
                 vec4 mask = texture(ocean_mask, (ocean_mask_matrix*oe_layer_tilec).st);
@@ -39,7 +61,7 @@ osgEarth Sample - Ocean without elevation data
             }
         ]]></code>
     </terrainshader>
-        
+
     <viewpoints>
         <viewpoint name="Los Angeles" heading="35.27" height="97.48" lat="34.051" long="-117.974" pitch="-17" range="136405"/>
         <viewpoint name="Above water" heading="-76.17264538992794" height="-199.5569639196619" lat="33.27975381179682" long="-118.3307776586542" pitch="-10.06523772274543" range="3739.161570538204"/>

@@ -566,10 +566,10 @@ SimpleOceanLayer::init()
     osg::StateSet* ss = getOrCreateStateSet();
     ss->setDataVariance(osg::Object::DYNAMIC);
 
-    VirtualProgram* vp = VirtualProgram::getOrCreate(ss);
-    vp->setName(typeid(*this).name());
-    Shaders shaders;
-    shaders.load(vp, shaders.SimpleOceanLayer);
+    // Shader loads in prepareForRendering(), not init(): Rex
+    // registers the oe_use_shared_layer pragma callback in setMap(),
+    // which MapNode runs before prepareForRendering(). Loading here
+    // left the pragma unexpanded ("keyword not matched").
 
     ss->setDefine("OE_TERRAIN_RENDER_ELEVATION", osg::StateAttribute::OFF);
     ss->setDefine("OE_TERRAIN_RENDER_NORMAL_MAP", osg::StateAttribute::OFF);
@@ -599,8 +599,8 @@ SimpleOceanLayer::init()
 
     syncUniformsFromOptions();
     setColor(options().color().get());
-    if (options().maskLayer().getLayer() || !options().textureURI()->empty() || options().surfaceImage().get())
-        OE_WARN << LC << "mask_layer/texture/surface image are deprecated and ignored by the spectral ocean model\n";
+    if (!options().textureURI()->empty() || options().surfaceImage().get())
+        OE_WARN << LC << "texture/surface image are deprecated and ignored by the spectral ocean model\n";
 
     ss->getOrCreateUniform("oe_ocean_waveLOD", osg::Uniform::FLOAT)->set((float)_waveLOD);
     {
@@ -650,8 +650,33 @@ SimpleOceanLayer::openImplementation()
     Status parent = VisibleLayer::openImplementation();
     if (parent.isError())
         return parent;
-
+    Status maskStatus = options().maskLayer().open(getReadOptions());
+    if (maskStatus.isError())
+        OE_WARN << LC << "mask layer failed to open: " << maskStatus.message() << "\n";
+    updateMaskLayer();
     return Status::NoError;
+}
+
+void
+SimpleOceanLayer::updateMaskLayer()
+{
+    ImageLayer* layer = options().maskLayer().getLayer();
+    osg::StateSet* ss = getOrCreateStateSet();
+    if (layer && layer->isOpen() && layer->isShared()
+        && layer->getSharedTextureUniformName() == "ocean_mask"
+        && layer->getSharedTextureMatrixUniformName() == "ocean_mask_matrix")
+    {
+        ss->setDefine("OE_OCEAN_MASK", "1");
+        ss->setDefine("OE_OCEAN_MASK_MATRIX", "1");
+    }
+    else
+    {
+        if (layer && layer->isOpen())
+            OE_WARN << LC << "mask layer must be shared with shared_sampler=ocean_mask"
+                    << " and shared_matrix=ocean_mask_matrix; mask disabled\n";
+        ss->removeDefine("OE_OCEAN_MASK");
+        ss->removeDefine("OE_OCEAN_MASK_MATRIX");
+    }
 }
 
 void
@@ -660,6 +685,16 @@ SimpleOceanLayer::prepareForRendering(TerrainEngine* engine)
     VisibleLayer::prepareForRendering(engine);
     if (!engine)
         return;
+    if (!_shaderLoaded)
+    {
+        osg::StateSet* ss = getOrCreateStateSet();
+        VirtualProgram* vp = VirtualProgram::getOrCreate(ss);
+        vp->setName(typeid(*this).name());
+        Shaders shaders;
+        shaders.load(vp, shaders.SimpleOceanLayer);
+        _shaderLoaded = true;
+    }
+    updateMaskLayer();
 
     std::lock_guard<std::recursive_mutex> lock(_windMutex);
     if (!_fft)
@@ -709,6 +744,8 @@ void
 SimpleOceanLayer::addedToMap(const Map* map)
 {
     VisibleLayer::addedToMap(map);
+    options().maskLayer().addedToMap(map);
+    updateMaskLayer();
     bindWindLayer(map);
 }
 
@@ -1295,7 +1332,7 @@ void SimpleOceanLayer::setColor(const Color& color)
         ->set(osg::Vec3f(color.r(), color.g(), color.b()));
 }
 const Color& SimpleOceanLayer::getColor() const { return options().color().get(); }
-void SimpleOceanLayer::setMaskLayer(ImageLayer* layer) { options().maskLayer().setLayer(layer); }
+void SimpleOceanLayer::setMaskLayer(ImageLayer* layer) { options().maskLayer().setLayer(layer); updateMaskLayer(); }
 ImageLayer* SimpleOceanLayer::getMaskLayer() const { return options().maskLayer().getLayer(); }
 void SimpleOceanLayer::setUseBathymetry(const bool& value) { options().useBathymetry() = value; }
 const bool& SimpleOceanLayer::getUseBathymetry() const { return options().useBathymetry().get(); }
@@ -1359,6 +1396,25 @@ double SimpleOceanLayer::getSurfaceHeightAt(double x, double y, double t, osg::V
 
     const double Lwrap = 64.0 * 20037508.0 / std::pow(2.0, _waveLOD);
     double eta = 0.0, gx = 0.0, gy = 0.0;
+    // Domain warp: identical to oe_ocean_warp in the shader.
+    double xa = x, ya = y, j00 = 1.0, j01 = 0.0, j10 = 0.0, j11 = 1.0;
+    {
+        static const double W[3][3] = { {1130.0, 0.35, 1.3}, {710.0, 2.05, 4.2}, {437.0, 4.40, 0.6} };
+        const double q = 2.0 * osg::PI / Lwrap;
+        for (int i = 0; i < 3; ++i)
+        {
+            const double K0 = 2.0 * osg::PI / W[i][0];
+            const double ex = -std::sin(W[i][1]), ey = std::cos(W[i][1]);
+            const double Kx = std::floor(K0 * ey / q + 0.5) * q;
+            const double Ky = std::floor(K0 * -ex / q + 0.5) * q;
+            const double amp = 0.2222 / K0;
+            const double ph2 = Kx * x + Ky * y + W[i][2];
+            const double sn = amp * std::sin(ph2), cs = amp * std::cos(ph2);
+            xa += sn * ex; ya += sn * ey;
+            j00 += cs * ex * Kx; j01 += cs * ex * Ky; // d(xa)/dx, d(xa)/dy
+            j10 += cs * ey * Kx; j11 += cs * ey * Ky;
+        }
+    }
     for (int b = 0; b < 8; b++)
     {
         double k0 = 2.0 * osg::PI / (wl[b] * lamScale);
@@ -1370,21 +1426,48 @@ double SimpleOceanLayer::getSurfaceHeightAt(double x, double y, double t, osg::V
         {
             double ca = std::cos(dirAng[d]), sa = std::sin(dirAng[d]);
             osg::Vec2d dir(d0.x() * ca - d0.y() * sa, d0.x() * sa + d0.y() * ca);
-            double phase = k0 * (dir.x() * x + dir.y() * y) - w * t + ph[b][d];
+            // Anti-tiling detune: identical to oe_ocean_evalDir in the shader.
+            const double p0 = ph[b][d];
+            const double q = std::pow(2.0, 0.5 * (p0 * 7.31 - std::floor(p0 * 7.31) - 0.5));
+            const double ang = 0.48 * (p0 * 3.17 - std::floor(p0 * 3.17) - 0.5);
+            dir.set(dir.x() * std::cos(ang) - dir.y() * std::sin(ang),
+                    dir.x() * std::sin(ang) + dir.y() * std::cos(ang));
+            const double kq = k0 * q;
+            const double wq = std::floor(w * std::sqrt(q) * (3600.0 / (2.0 * osg::PI)) + 0.5)
+                * ((2.0 * osg::PI) / 3600.0);
+            double phase = kq * (dir.x() * xa + dir.y() * ya) - wq * t + p0;
             double ad = a * dirAmp[d];
             eta += ad * std::cos(phase);
-            gx += -ad * k0 * std::sin(phase) * dir.x();
-            gy += -ad * k0 * std::sin(phase) * dir.y();
+            gx += -ad * kq * std::sin(phase) * dir.x();
+            gy += -ad * kq * std::sin(phase) * dir.y();
         }
+    }
+    {
+        const double g0 = gx, g1 = gy; // chain rule: J^T * grad
+        gx = j00 * g0 + j10 * g1;
+        gy = j01 * g0 + j11 * g1;
     }
 
     {
         std::lock_guard<std::recursive_mutex> lock(_windMutex);
         if (_fft && _fft->built && _fft->mixEff > 0.0f)
         {
-            eta += _fft->casc[0].sampleA(x, y, 0) + _fft->casc[1].sampleA(x, y, 0);
-            gx += _fft->casc[0].sampleB(x, y, 0) + _fft->casc[1].sampleB(x, y, 0);
-            gy += _fft->casc[0].sampleB(x, y, 1) + _fft->casc[1].sampleB(x, y, 1);
+            // Mirror the shader FFT anti-tiling transform exactly:
+            // cascade coord = scale * rot(p, angle); gradient chain
+            // rule grad_p = scale * rot(grad_coord, -angle).
+            const double fftAng[2] = { -0.401, 0.646 };
+            const double fftScale[2] = { 0.83, 1.31 };
+            for (int c = 0; c < 2; c++)
+            {
+                const double ca = std::cos(fftAng[c]), sa = std::sin(fftAng[c]);
+                const double qx = fftScale[c] * (x * ca - y * sa);
+                const double qy = fftScale[c] * (x * sa + y * ca);
+                eta += _fft->casc[c].sampleA(qx, qy, 0);
+                const double gu = _fft->casc[c].sampleB(qx, qy, 0);
+                const double gv = _fft->casc[c].sampleB(qx, qy, 1);
+                gx += fftScale[c] * (gu * ca + gv * sa);
+                gy += fftScale[c] * (-gu * sa + gv * ca);
+            }
         }
     }
 

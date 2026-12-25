@@ -198,6 +198,8 @@ namespace osgEarth
         virtual void addedToMap(const class Map*) override;
         virtual void removedFromMap(const class Map*) override;
         virtual void prepareForRendering(TerrainEngine* engine) override;
+        void updateMaskLayer();
+        bool _shaderLoaded = false;
         virtual Config getConfig() const override;
 
         //! Single per-frame synchronization point during cull: updates time,

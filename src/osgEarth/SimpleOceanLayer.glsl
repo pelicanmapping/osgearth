@@ -1,6 +1,10 @@
 #pragma vp_entryPoint oe_ocean_VS
 #pragma vp_location vertex_view
 #pragma import_defines(OE_USE_GL4)
+#pragma import_defines(OE_OCEAN_MASK_MATRIX)
+#ifdef OE_OCEAN_MASK_MATRIX
+#pragma oe_use_shared_layer(ocean_mask, ocean_mask_matrix)
+#endif
 
 #define OE_OCEAN_DISP 1
 #define OE_PI 3.14159265359
@@ -42,13 +46,14 @@ vec3 oe_UpVectorView;
 uint64_t oe_terrain_getElevationHandle();
 vec2 oe_terrain_getElevationCoords(in vec2);
 vec2 oe_terrain_getElevationMinMax();
-out vec2 oe_ocean_elevCoord;
 flat out uint64_t oe_ocean_elevTex;
 flat out vec2 oe_ocean_elevMinMax;
-flat out float oe_ocean_hasElev;
-#else
-flat out float oe_ocean_hasElev;
 #endif
+// Declared exactly once, unconditionally: FS reads both in legacy
+// and NVGL (legacy writes hasElev=0, elevCoord=0). Declaring inside
+// OE_USE_GL4 was the reviewer legacy undefined-variable failure.
+flat out float oe_ocean_hasElev;
+out vec2 oe_ocean_elevCoord;
 
 vec2 oe_terrain_scaleCoordsToRefLOD(in vec2 tc, in float refLOD);
 
@@ -61,12 +66,16 @@ flat out mat3 oe_ocean_normalMatrix;
 flat out float oe_ocean_lodFade;
 flat out float oe_ocean_level;
 out vec2 oe_ocean_tilec;
+out vec2 oe_ocean_maskCoord;
 flat out float oe_ocean_elevScale;
 flat out float oe_ocean_cosLat;
 
 float oe_ocean_wrapLen() { return 64.0 * 20037508.0 / exp2(oe_ocean_waveLOD); }
 
 struct OE_Band { float k0; float k; float w; float a; };
+mat2 oe_ocean_jac = mat2(0.0);  // d(analytic chop)/d(warped p)
+float oe_ocean_varAll = 0.0;    // analytic slope variance
+float oe_ocean_varLost = 0.0;   // part removed by the pixel filter
 
 float oe_ocean_localK(in float k0, in float hDepth)
 {
@@ -107,7 +116,10 @@ OE_Band oe_ocean_band(in float wavelength, in float weight,
     b.k0 = floor(b.k0 * wrapLen / (2.0 * OE_PI) + 0.5)
         * (2.0 * OE_PI) / wrapLen;
     b.k = b.k0; b.w = 0.0; b.a = 0.0;
-    if (wl <= 2.0 * max(nyquistCut, 0.1)) return b;
+    float ksVar = oe_ocean_shoalingKs(oe_ocean_localK(b.k0, hDepth), b.k0, hDepth);
+    float ak = weight * ampScale * ksVar * b.k0;
+    oe_ocean_varAll += 1.5303 * ak * ak; // 1.5 * E[detune q^2]=1.0202
+    if (wl <= 2.0 * max(nyquistCut, 0.1)) { oe_ocean_varLost += 1.5303 * ak * ak; return b; }
 
     float w = sqrt(OE_G * b.k0);
     w = floor(w * (3600.0 / (2.0 * OE_PI)) + 0.5) * ((2.0 * OE_PI) / 3600.0);
@@ -125,10 +137,44 @@ OE_Band oe_ocean_band(in float wavelength, in float weight,
     b.k = k;
     float wlLocal = (2.0 * OE_PI) / k;
     float modeMask = smoothstep(2.0, 4.0, wlLocal / max(nyquistCut, 0.1));
+    oe_ocean_varLost += 1.5303 * ak * ak * (1.0 - modeMask * modeMask);
     if (modeMask <= 0.0001) return b;
     float ks = oe_ocean_shoalingKs(k, b.k0, hDepth);
     b.a = weight * ampScale * ks * modeMask;
     return b;
+}
+
+vec2 oe_ocean_rot(in vec2 v, in float ang)
+{
+    float c = cos(ang), sn = sin(ang);
+    return vec2(v.x * c - v.y * sn, v.x * sn + v.y * c);
+}
+
+// Anti-tiling domain warp for the analytic field only (not FFT).
+// Three long waves (~1130/710/437 m) displace p by 40/25/15 m.
+// J = d(warped)/dp; gradient w.r.t. p is grad * J.
+// MUST stay identical in VS, FS and getSurfaceHeightAt().
+vec2 oe_ocean_warp(in vec2 p, out mat2 J)
+{
+    const vec4 W[3] = vec4[3](   // wavelength, angle, phase, unused
+        vec4(1130.0, 0.35, 1.3, 0.0),
+        vec4( 710.0, 2.05, 4.2, 0.0),
+        vec4( 437.0, 4.40, 0.6, 0.0));
+    float q = 6.28318530718 / oe_ocean_wrapLen();
+    vec2 r = p;
+    J = mat2(1.0);
+    for (int i = 0; i < 3; i++)
+    {
+        float K0 = 6.28318530718 / W[i].x;
+        vec2 e = vec2(-sin(W[i].y), cos(W[i].y));
+        // periodic over the waveCoord wrap
+        vec2 K = floor(K0 * vec2(cos(W[i].y), sin(W[i].y)) / q + 0.5) * q;
+        float a = 0.2222 / K0;
+        float ph = dot(K, p) + W[i].z;
+        r += a * sin(ph) * e;
+        J += outerProduct(e, K) * (a * cos(ph));
+    }
+    return r;
 }
 
 void oe_ocean_evalDir(in vec2 p, in vec2 dir, in float phase0,
@@ -137,10 +183,21 @@ void oe_ocean_evalDir(in vec2 p, in vec2 dir, in float phase0,
 {
     if (b.a == 0.0) return;
     b.a *= dirAmp;
+    // Anti-tiling: 8 bands x 5 directions form a visible lattice. Detune
+    // each of the 40 modes (+-0.25 octave, +-14 deg), keyed by phase0.
+    // MUST stay identical in VS, FS and getSurfaceHeightAt().
+    float q = exp2(0.5 * (fract(phase0 * 7.31) - 0.5));
+    float ang = 0.48 * (fract(phase0 * 3.17) - 0.5);
+    dir = vec2(dir.x * cos(ang) - dir.y * sin(ang),
+               dir.x * sin(ang) + dir.y * cos(ang));
+    b.k0 *= q;
+    b.w = floor(b.w * sqrt(q) * (3600.0 / (2.0 * OE_PI)) + 0.5)
+        * ((2.0 * OE_PI) / 3600.0);
     float phase = b.k0 * dot(dir, p) - b.w * t + phase0;
     eta += b.a * cos(phase);
     gradEta += (-b.a * b.k0 * sin(phase)) * dir;
-    chop += (b.a * sin(phase)) * dir;
+    chop -= (b.a * sin(phase)) * dir;
+    oe_ocean_jac += (-b.a * b.k0 * cos(phase)) * outerProduct(dir, dir);
 }
 
 void oe_ocean_VS(inout vec4 vertexView)
@@ -155,9 +212,15 @@ void oe_ocean_VS(inout vec4 vertexView)
     oe_ocean_hasElev = (oe_ocean_elevTex > uint64_t(0)) ? 1.0 : 0.0;
 #else
     oe_ocean_elevScale = 1.0;
-    oe_ocean_hasElev = 1.0;
+    oe_ocean_hasElev = 0.0;
+    oe_ocean_elevCoord = vec2(0.0);
 #endif
     oe_ocean_tilec = oe_layer_tilec.st;
+#ifdef OE_OCEAN_MASK_MATRIX
+    oe_ocean_maskCoord = (ocean_mask_matrix * oe_layer_tilec).st;
+#else
+    oe_ocean_maskCoord = oe_layer_tilec.st;
+#endif
 
     vec2 refCoord = oe_terrain_scaleCoordsToRefLOD(oe_layer_tilec.st, oe_ocean_waveLOD);
     vec2 refOrigin = floor(oe_tile_key.xy * exp2(oe_ocean_waveLOD - oe_tile_key.z));
@@ -180,8 +243,11 @@ void oe_ocean_VS(inout vec4 vertexView)
     float altGate = (oe_ocean_maxAltitude > 0.0)
         ? (1.0 - smoothstep(oe_ocean_maxAltitude * 0.85, oe_ocean_maxAltitude, oe_ocean_cameraAlt))
         : 1.0;
-    oe_ocean_lodFade = step(oe_ocean_minLevel, lodF)
-        * step(lodF, oe_ocean_maxLevel) * altGate;
+    // Three-level ramp: lodF is an integer tile level and lodFade is
+    // flat per tile, so a step() (or one-level ramp) is a visible
+    // cut line at the tile boundary (reviewer screenshot).
+    oe_ocean_lodFade = smoothstep(oe_ocean_minLevel - 3.0, oe_ocean_minLevel, lodF)
+        * (1.0 - smoothstep(oe_ocean_maxLevel, oe_ocean_maxLevel + 3.0, lodF)) * altGate;
 
     float vElev = 0.0;
 #ifdef OE_USE_GL4
@@ -224,61 +290,64 @@ void oe_ocean_VS(inout vec4 vertexView)
         vec2 chopVS = vec2(0.0);
         vec2 chopFFTVS = vec2(0.0); // FFT D' (lambda already applied on the CPU)
 
+        mat2 warpJ;
+        vec2 pa = oe_ocean_warp(p, warpJ);
+
         OE_Band band0 = oe_ocean_band(303.8 * lamScale, 0.0041, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 0.000, t, band0, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 5.791, t, band0, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 0.360, t, band0, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 3.507, t, band0, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 2.348, t, band0, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 0.000, t, band0, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 5.791, t, band0, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 0.360, t, band0, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 3.507, t, band0, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 2.348, t, band0, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band1 = oe_ocean_band(202.5 * lamScale, 0.0651, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 2.849, t, band1, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 3.934, t, band1, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 1.040, t, band1, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 2.068, t, band1, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 3.391, t, band1, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 2.849, t, band1, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 3.934, t, band1, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 1.040, t, band1, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 2.068, t, band1, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 3.391, t, band1, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band2 = oe_ocean_band(135.0 * lamScale, 0.1771, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 6.104, t, band2, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 5.160, t, band2, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 1.125, t, band2, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 6.253, t, band2, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 5.127, t, band2, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 6.104, t, band2, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 5.160, t, band2, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 1.125, t, band2, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 6.253, t, band2, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 5.127, t, band2, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band3 = oe_ocean_band(90.0 * lamScale, 0.2206, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 2.776, t, band3, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 5.824, t, band3, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 2.728, t, band3, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 4.048, t, band3, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 2.027, t, band3, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 2.776, t, band3, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 5.824, t, band3, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 2.728, t, band3, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 4.048, t, band3, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 2.027, t, band3, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band4 = oe_ocean_band(60.0 * lamScale, 0.1942, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 4.778, t, band4, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 3.494, t, band4, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 4.152, t, band4, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 2.635, t, band4, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 0.853, t, band4, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 4.778, t, band4, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 3.494, t, band4, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 4.152, t, band4, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 2.635, t, band4, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 0.853, t, band4, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band5 = oe_ocean_band(40.0 * lamScale, 0.1465, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 2.076, t, band5, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 3.112, t, band5, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 0.002, t, band5, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 1.017, t, band5, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 2.640, t, band5, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 2.076, t, band5, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 3.112, t, band5, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 0.002, t, band5, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 1.017, t, band5, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 2.640, t, band5, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band6 = oe_ocean_band(26.7 * lamScale, 0.1031, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 6.189, t, band6, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 4.545, t, band6, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 1.795, t, band6, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 2.627, t, band6, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 1.260, t, band6, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 6.189, t, band6, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 4.545, t, band6, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 1.795, t, band6, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 2.627, t, band6, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 1.260, t, band6, 0.5, disp, dummyGrad, chopVS);
 
         OE_Band band7 = oe_ocean_band(17.8 * lamScale, 0.0705, ampScale, hDepth, nyquistCutVS);
-        oe_ocean_evalDir(p, d0, 3.619, t, band7, 1.0, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d1, 6.167, t, band7, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d2, 5.784, t, band7, 0.866025, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d3, 2.955, t, band7, 0.5, disp, dummyGrad, chopVS);
-        oe_ocean_evalDir(p, d4, 4.827, t, band7, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d0, 3.619, t, band7, 1.0, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d1, 6.167, t, band7, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d2, 5.784, t, band7, 0.866025, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d3, 2.955, t, band7, 0.5, disp, dummyGrad, chopVS);
+        oe_ocean_evalDir(pa, d4, 4.827, t, band7, 0.5, disp, dummyGrad, chopVS);
 
         if (oe_ocean_fftMix > 0.0)
         {
@@ -286,10 +355,13 @@ void oe_ocean_VS(inout vec4 vertexView)
             vec2 n1 = vec2(textureSize(oe_ocean_fftA1, 0));
             float lod0 = max(log2(nyquistCutVS / (oe_ocean_fftL.x / n0.x)), 0.0);
             float lod1 = max(log2(nyquistCutVS / (oe_ocean_fftL.y / n1.x)), 0.0);
-            vec4 fa0 = textureLod(oe_ocean_fftA0, p / oe_ocean_fftL.x + 0.5 / n0, lod0);
-            vec4 fa1 = textureLod(oe_ocean_fftA1, p / oe_ocean_fftL.y + 0.5 / n1, lod1);
+            vec4 fa0 = textureLod(oe_ocean_fftA0,
+                oe_ocean_rot(p, -0.401) * 0.83 / oe_ocean_fftL.x + 0.5 / n0, lod0);
+            vec4 fa1 = textureLod(oe_ocean_fftA1,
+                oe_ocean_rot(p, 0.646) * 1.31 / oe_ocean_fftL.y + 0.5 / n1, lod1);
             disp += offWVS * (fa0.r + fa1.r);
-            chopFFTVS = offWVS * (fa0.gb + fa1.gb);
+            chopFFTVS = offWVS * (oe_ocean_rot(fa0.gb, 0.401) / 0.83
+                + oe_ocean_rot(fa1.gb, -0.646) / 1.31);
         }
 
         if (oe_ocean_hasElev > 0.5)
@@ -324,6 +396,10 @@ void oe_ocean_VS(inout vec4 vertexView)
 #pragma vp_entryPoint oe_ocean_FS
 #pragma vp_location fragment_coloring
 #pragma import_defines(OE_USE_GL4)
+#pragma import_defines(OE_OCEAN_MASK)
+#ifdef OE_OCEAN_MASK
+#pragma oe_use_shared_layer(ocean_mask, ocean_mask_matrix)
+#endif
 
 #define OE_OCEAN_SHORE 1
 #define OE_OCEAN_DIAG 0
@@ -333,12 +409,10 @@ void oe_ocean_VS(inout vec4 vertexView)
 
 #ifdef OE_USE_GL4
 flat in uint64_t oe_ocean_elevTex;
-in vec2 oe_ocean_elevCoord;
 flat in vec2 oe_ocean_elevMinMax;
-flat in float oe_ocean_hasElev;
-#else
-flat in float oe_ocean_hasElev;
 #endif
+flat in float oe_ocean_hasElev;
+in vec2 oe_ocean_elevCoord; // exactly once, both modes (see VS)
 
 uniform float oe_ocean_seaLevel;
 uniform float oe_ocean_time;
@@ -379,6 +453,7 @@ flat in mat3 oe_ocean_normalMatrix;
 flat in float oe_ocean_lodFade;
 flat in float oe_ocean_level;
 in vec2 oe_ocean_tilec;
+in vec2 oe_ocean_maskCoord;
 flat in float oe_ocean_elevScale;
 flat in float oe_ocean_cosLat;
 in vec3 vp_Normal;
@@ -436,6 +511,9 @@ float oe_ocean_vnoise(in vec2 q) { return oe_ocean_vnoiseP(q, vec2(1024.0)); }
 float oe_ocean_wrapLen() { return 64.0 * 20037508.0 / exp2(oe_ocean_waveLOD); }
 
 struct OE_Band { float k0; float k; float w; float a; };
+mat2 oe_ocean_jac = mat2(0.0);  // d(analytic chop)/d(warped p)
+float oe_ocean_varAll = 0.0;    // analytic slope variance
+float oe_ocean_varLost = 0.0;   // part removed by the pixel filter
 
 float oe_ocean_localK(in float k0, in float hDepth)
 {
@@ -476,7 +554,10 @@ OE_Band oe_ocean_band(in float wavelength, in float weight,
     b.k0 = floor(b.k0 * wrapLen / (2.0 * OE_PI) + 0.5)
         * (2.0 * OE_PI) / wrapLen;
     b.k = b.k0; b.w = 0.0; b.a = 0.0;
-    if (wl <= 2.0 * max(nyquistCut, 0.1)) return b;
+    float ksVar = oe_ocean_shoalingKs(oe_ocean_localK(b.k0, hDepth), b.k0, hDepth);
+    float ak = weight * ampScale * ksVar * b.k0;
+    oe_ocean_varAll += 1.5303 * ak * ak; // 1.5 * E[detune q^2]=1.0202
+    if (wl <= 2.0 * max(nyquistCut, 0.1)) { oe_ocean_varLost += 1.5303 * ak * ak; return b; }
 
     float w = sqrt(OE_G * b.k0);
     w = floor(w * (3600.0 / (2.0 * OE_PI)) + 0.5) * ((2.0 * OE_PI) / 3600.0);
@@ -494,10 +575,44 @@ OE_Band oe_ocean_band(in float wavelength, in float weight,
     b.k = k;
     float wlLocal = (2.0 * OE_PI) / k;
     float modeMask = smoothstep(2.0, 4.0, wlLocal / max(nyquistCut, 0.1));
+    oe_ocean_varLost += 1.5303 * ak * ak * (1.0 - modeMask * modeMask);
     if (modeMask <= 0.0001) return b;
     float ks = oe_ocean_shoalingKs(k, b.k0, hDepth);
     b.a = weight * ampScale * ks * modeMask;
     return b;
+}
+
+vec2 oe_ocean_rot(in vec2 v, in float ang)
+{
+    float c = cos(ang), sn = sin(ang);
+    return vec2(v.x * c - v.y * sn, v.x * sn + v.y * c);
+}
+
+// Anti-tiling domain warp for the analytic field only (not FFT).
+// Three long waves (~1130/710/437 m) displace p by 40/25/15 m.
+// J = d(warped)/dp; gradient w.r.t. p is grad * J.
+// MUST stay identical in VS, FS and getSurfaceHeightAt().
+vec2 oe_ocean_warp(in vec2 p, out mat2 J)
+{
+    const vec4 W[3] = vec4[3](   // wavelength, angle, phase, unused
+        vec4(1130.0, 0.35, 1.3, 0.0),
+        vec4( 710.0, 2.05, 4.2, 0.0),
+        vec4( 437.0, 4.40, 0.6, 0.0));
+    float q = 6.28318530718 / oe_ocean_wrapLen();
+    vec2 r = p;
+    J = mat2(1.0);
+    for (int i = 0; i < 3; i++)
+    {
+        float K0 = 6.28318530718 / W[i].x;
+        vec2 e = vec2(-sin(W[i].y), cos(W[i].y));
+        // periodic over the waveCoord wrap
+        vec2 K = floor(K0 * vec2(cos(W[i].y), sin(W[i].y)) / q + 0.5) * q;
+        float a = 0.2222 / K0;
+        float ph = dot(K, p) + W[i].z;
+        r += a * sin(ph) * e;
+        J += outerProduct(e, K) * (a * cos(ph));
+    }
+    return r;
 }
 
 void oe_ocean_evalDir(in vec2 p, in vec2 dir, in float phase0,
@@ -506,10 +621,21 @@ void oe_ocean_evalDir(in vec2 p, in vec2 dir, in float phase0,
 {
     if (b.a == 0.0) return;
     b.a *= dirAmp;
+    // Anti-tiling: 8 bands x 5 directions form a visible lattice. Detune
+    // each of the 40 modes (+-0.25 octave, +-14 deg), keyed by phase0.
+    // MUST stay identical in VS, FS and getSurfaceHeightAt().
+    float q = exp2(0.5 * (fract(phase0 * 7.31) - 0.5));
+    float ang = 0.48 * (fract(phase0 * 3.17) - 0.5);
+    dir = vec2(dir.x * cos(ang) - dir.y * sin(ang),
+               dir.x * sin(ang) + dir.y * cos(ang));
+    b.k0 *= q;
+    b.w = floor(b.w * sqrt(q) * (3600.0 / (2.0 * OE_PI)) + 0.5)
+        * ((2.0 * OE_PI) / 3600.0);
     float phase = b.k0 * dot(dir, p) - b.w * t + phase0;
     eta += b.a * cos(phase);
     gradEta += (-b.a * b.k0 * sin(phase)) * dir;
-    chop += (b.a * sin(phase)) * dir;
+    chop -= (b.a * sin(phase)) * dir;
+    oe_ocean_jac += (-b.a * b.k0 * cos(phase)) * outerProduct(dir, dir);
 }
 
 float oe_ocean_caustics(in vec2 uv, in float t)
@@ -551,7 +677,8 @@ vec3 oe_ocean_underwaterEffects(in vec3 baseCol, in vec2 p, in vec3 viewDir, in 
 void oe_ocean_FS(inout vec4 color)
 {
     if (OE_OCEAN_DIAG == 1) { color = vec4(1.0, 0.0, 1.0, 0.0); return; }
-    if (oe_ocean_lodFade < 0.001) discard;
+    // No lodFade discard: base coverage draws at every level;
+    // lodFade attenuates detail only (cut-line fix).
 
     vec3 V = normalize(oe_ocean_viewDir);
     vec3 U = normalize(oe_ocean_upView);
@@ -565,6 +692,12 @@ void oe_ocean_FS(inout vec4 color)
         : (oe_ocean_remap(elevation, oe_ocean_seaLevel - 0.8, oe_ocean_seaLevel + 0.02, 1.0, 0.0)
             * (1.0 - smoothstep(0.0, 0.10, elevation - oe_ocean_seaLevel)));
 
+#ifdef OE_OCEAN_MASK
+    // No bathymetry: shared mask alpha is the land/sea source
+    // (stock contract). Valid elevation is never overridden.
+    if (oe_ocean_hasElev < 0.5)
+        waterMask *= texture(ocean_mask, oe_ocean_maskCoord).a;
+#endif
     if (waterMask < 0.02) discard;
 
     bool elevNodata = (oe_ocean_hasElev < 0.5) || (elevation == 0.0);
@@ -595,7 +728,12 @@ void oe_ocean_FS(inout vec4 color)
     float hDepth = max(depth, 0.25);
     float slant = max(depth, 0.0) / max(dot(V, U), 0.20);
     float cover = 1.0 - exp(-0.045 * slant);
-    color = vec4(oe_ocean_baseColor, waterMask * cover * oe_ocean_lodFade);
+    // Depth-graded body: shallow turquoise to deep blue (presentation
+    // over Beer-Lambert cover; baseColor remains the deep anchor).
+    float shallowF = (oe_ocean_hasElev > 0.5)
+        ? 1.0 - smoothstep(0.5, 18.0, max(depth, 0.0)) : 0.0;
+    vec3 bodyCol = mix(oe_ocean_baseColor, vec3(0.13, 0.42, 0.42), shallowF * 0.40);
+    color = vec4(bodyCol, waterMask * cover);
 
     oe_pbr.roughness = 0.28;
     oe_pbr.ao = 1.0;
@@ -625,70 +763,85 @@ void oe_ocean_FS(inout vec4 color)
         vec2 dPdx = dFdx(oe_ocean_waveCoord);
         vec2 dPdy = dFdy(oe_ocean_waveCoord);
         float fftMipVar = 0.0;
-        float nyquistCutFS = max(fp * 0.5, 0.1);
+        float nyquistCutFS = max(fp, 0.1); // fade 4 -> 2 pixels per wave
 
         float eta = 0.0;
+        float etaLong = 0.0; // bands 0-3 only: swell relief, no camo patches
         vec2 chopFS = vec2(0.0);
         vec2 chopFFTFS = vec2(0.0); // FFT D' (lambda already applied on the CPU)
         vec2 gradEta = vec2(0.0);
         vec2 p = oe_ocean_waveCoord;
         float t = oe_ocean_time;
 
+        mat2 warpJ;
+        vec2 pa = oe_ocean_warp(p, warpJ);
+
         OE_Band band0 = oe_ocean_band(303.8 * lamScale, 0.0041, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 0.000, t, band0, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 5.791, t, band0, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 0.360, t, band0, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 3.507, t, band0, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 2.348, t, band0, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 0.000, t, band0, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 5.791, t, band0, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 0.360, t, band0, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 3.507, t, band0, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 2.348, t, band0, 0.5, eta, gradEta, chopFS);
 
         OE_Band band1 = oe_ocean_band(202.5 * lamScale, 0.0651, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 2.849, t, band1, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 3.934, t, band1, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 1.040, t, band1, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 2.068, t, band1, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 3.391, t, band1, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 2.849, t, band1, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 3.934, t, band1, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 1.040, t, band1, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 2.068, t, band1, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 3.391, t, band1, 0.5, eta, gradEta, chopFS);
 
         OE_Band band2 = oe_ocean_band(135.0 * lamScale, 0.1771, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 6.104, t, band2, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 5.160, t, band2, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 1.125, t, band2, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 6.253, t, band2, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 5.127, t, band2, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 6.104, t, band2, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 5.160, t, band2, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 1.125, t, band2, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 6.253, t, band2, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 5.127, t, band2, 0.5, eta, gradEta, chopFS);
 
         OE_Band band3 = oe_ocean_band(90.0 * lamScale, 0.2206, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 2.776, t, band3, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 5.824, t, band3, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 2.728, t, band3, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 4.048, t, band3, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 2.027, t, band3, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 2.776, t, band3, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 5.824, t, band3, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 2.728, t, band3, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 4.048, t, band3, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 2.027, t, band3, 0.5, eta, gradEta, chopFS);
+
+        etaLong = eta;
 
         OE_Band band4 = oe_ocean_band(60.0 * lamScale, 0.1942, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 4.778, t, band4, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 3.494, t, band4, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 4.152, t, band4, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 2.635, t, band4, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 0.853, t, band4, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 4.778, t, band4, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 3.494, t, band4, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 4.152, t, band4, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 2.635, t, band4, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 0.853, t, band4, 0.5, eta, gradEta, chopFS);
 
         OE_Band band5 = oe_ocean_band(40.0 * lamScale, 0.1465, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 2.076, t, band5, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 3.112, t, band5, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 0.002, t, band5, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 1.017, t, band5, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 2.640, t, band5, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 2.076, t, band5, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 3.112, t, band5, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 0.002, t, band5, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 1.017, t, band5, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 2.640, t, band5, 0.5, eta, gradEta, chopFS);
 
         OE_Band band6 = oe_ocean_band(26.7 * lamScale, 0.1031, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 6.189, t, band6, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 4.545, t, band6, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 1.795, t, band6, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 2.627, t, band6, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 1.260, t, band6, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 6.189, t, band6, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 4.545, t, band6, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 1.795, t, band6, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 2.627, t, band6, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 1.260, t, band6, 0.5, eta, gradEta, chopFS);
 
         OE_Band band7 = oe_ocean_band(17.8 * lamScale, 0.0705, ampScale, hDepth, nyquistCutFS);
-        oe_ocean_evalDir(p, d0, 3.619, t, band7, 1.0, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d1, 6.167, t, band7, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d2, 5.784, t, band7, 0.866025, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d3, 2.955, t, band7, 0.5, eta, gradEta, chopFS);
-        oe_ocean_evalDir(p, d4, 4.827, t, band7, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d0, 3.619, t, band7, 1.0, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d1, 6.167, t, band7, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d2, 5.784, t, band7, 0.866025, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d3, 2.955, t, band7, 0.5, eta, gradEta, chopFS);
+        oe_ocean_evalDir(pa, d4, 4.827, t, band7, 0.5, eta, gradEta, chopFS);
+
+        gradEta = gradEta * warpJ; // analytic part only, before FFT
+        if (oe_ocean_choppy > 0.5)
+        {
+            // X = p + D(p): world gradient = M^-T grad_p, M = I + dD/dp
+            mat2 M = mat2(1.0) + (oe_ocean_choppyFactor * oe_ocean_lodFade)
+                * (oe_ocean_jac * warpJ);
+            if (determinant(M) > 0.2) gradEta = gradEta * inverse(M);
+        }
 
         if (oe_ocean_fftMix > 0.0 && offWFS > 0.001)
         {
@@ -696,20 +849,30 @@ void oe_ocean_FS(inout vec4 color)
             vec2 n1 = vec2(textureSize(oe_ocean_fftA1, 0));
             vec2 o0 = vec2(0.5) / n0;
             vec2 o1 = vec2(0.5) / n1;
-            vec2 g0x = dPdx / oe_ocean_fftL.x, g0y = dPdy / oe_ocean_fftL.x;
-            vec2 g1x = dPdx / oe_ocean_fftL.y, g1y = dPdy / oe_ocean_fftL.y;
-            vec2 dsp = textureGrad(oe_ocean_fftA0, p / oe_ocean_fftL.x + o0, g0x, g0y).gb
-                + textureGrad(oe_ocean_fftA1, p / oe_ocean_fftL.y + o1, g1x, g1y).gb;
+            vec2 g0x = oe_ocean_rot(dPdx, -0.401) * (2.828 * 0.83 / oe_ocean_fftL.x); // mip bias 1.5
+            vec2 g0y = oe_ocean_rot(dPdy, -0.401) * (2.828 * 0.83 / oe_ocean_fftL.x);
+            vec2 g1x = oe_ocean_rot(dPdx, 0.646) * (2.828 * 1.31 / oe_ocean_fftL.y);
+            vec2 g1y = oe_ocean_rot(dPdy, 0.646) * (2.828 * 1.31 / oe_ocean_fftL.y);
+            vec2 dsp = oe_ocean_rot(textureGrad(oe_ocean_fftA0,
+                    oe_ocean_rot(p, -0.401) * 0.83 / oe_ocean_fftL.x + o0, g0x, g0y).gb, 0.401) / 0.83
+                + oe_ocean_rot(textureGrad(oe_ocean_fftA1,
+                    oe_ocean_rot(p, 0.646) * 1.31 / oe_ocean_fftL.y + o1, g1x, g1y).gb, -0.646) / 1.31;
             vec2 pu = p - dsp;
-            vec4 fa0 = textureGrad(oe_ocean_fftA0, pu / oe_ocean_fftL.x + o0, g0x, g0y);
-            vec4 fa1 = textureGrad(oe_ocean_fftA1, pu / oe_ocean_fftL.y + o1, g1x, g1y);
-            vec4 fb0 = textureGrad(oe_ocean_fftB0, pu / oe_ocean_fftL.x + o0, g0x, g0y);
-            vec4 fb1 = textureGrad(oe_ocean_fftB1, pu / oe_ocean_fftL.y + o1, g1x, g1y);
+            vec4 fa0 = textureGrad(oe_ocean_fftA0,
+                oe_ocean_rot(pu, -0.401) * 0.83 / oe_ocean_fftL.x + o0, g0x, g0y);
+            vec4 fa1 = textureGrad(oe_ocean_fftA1,
+                oe_ocean_rot(pu, 0.646) * 1.31 / oe_ocean_fftL.y + o1, g1x, g1y);
+            vec4 fb0 = textureGrad(oe_ocean_fftB0,
+                oe_ocean_rot(pu, -0.401) * 0.83 / oe_ocean_fftL.x + o0, g0x, g0y);
+            vec4 fb1 = textureGrad(oe_ocean_fftB1,
+                oe_ocean_rot(pu, 0.646) * 1.31 / oe_ocean_fftL.y + o1, g1x, g1y);
             eta += offWFS * (fa0.r + fa1.r);
-            gradEta += offWFS * (fb0.rg + fb1.rg);
-            chopFFTFS = offWFS * (fa0.gb + fa1.gb);
-            fftMipVar = offWFS * (max(fb0.b - dot(fb0.rg, fb0.rg), 0.0)
-                + max(fb1.b - dot(fb1.rg, fb1.rg), 0.0));
+            gradEta += offWFS * (0.83 * oe_ocean_rot(fb0.rg, 0.401)
+                + 1.31 * oe_ocean_rot(fb1.rg, -0.646));
+            chopFFTFS = offWFS * (oe_ocean_rot(fa0.gb, 0.401) / 0.83
+                + oe_ocean_rot(fa1.gb, -0.646) / 1.31);
+            fftMipVar = offWFS * (0.83 * 0.83 * max(fb0.b - dot(fb0.rg, fb0.rg), 0.0)
+                + 1.31 * 1.31 * max(fb1.b - dot(fb1.rg, fb1.rg), 0.0));
         }
 
         float kPeak = 6.2831853 / max(90.0 * lamScale, 1.0);
@@ -718,7 +881,11 @@ void oe_ocean_FS(inout vec4 color)
             ? clamp(0.55 * max(depth, 0.0) / max(Hs * ksEff, 0.01), 0.0, 1.0)
             : 1.0;
         eta *= breakScale;
+        etaLong *= breakScale;
         gradEta *= breakScale;
+        // Footprint LOD: unresolved detail transfers to roughness
+        // before the tile boundary so both sides converge (pattern).
+        float farDetail = 1.0 - smoothstep(3.0, 40.0, fp);
 
         // Near-shore wave refraction by rotating summed gradEta
         float shoreMaxDepth = max(oe_ocean_shoreWidth, 2.0);
@@ -775,27 +942,51 @@ void oe_ocean_FS(inout vec4 color)
             pChop += D;
         }
 
-        float normalBlend = 1.0 - smoothstep(10.0, 100.0, fp);
+        // Capillary micro-normal: 3 analytic directions, wavelengths
+        // 2.3/0.9/0.37 m, footprint-gated so unresolved variance goes
+        // to roughness instead of aliasing (near sparkle, far calm).
+        {
+            float microAmp = 0.055 * clamp(wSpeed / 10.0, 0.25, 1.6)
+                * clamp(oe_ocean_detailStrength, 0.0, 1.0) / 0.35;
+            vec2 mp = pChop - wDisp * 0.55;
+            float g1 = 1.0 - smoothstep(0.55, 1.15, fp);
+            float g2 = 1.0 - smoothstep(0.22, 0.45, fp);
+            float g3 = 1.0 - smoothstep(0.09, 0.19, fp);
+            if (g1 > 0.001)
+            {
+                // break the fixed 3-sine grid near the camera
+                float warp = 6.2832 * oe_ocean_vnoise(mp * 0.13);
+                vec2 m1 = vec2(d0.x * 0.94 - d0.y * 0.34, d0.x * 0.34 + d0.y * 0.94);
+                vec2 m2 = vec2(d0.x * 0.71 + d0.y * 0.71, -d0.x * 0.71 + d0.y * 0.71);
+                vec2 m3 = vec2(d0.x * 0.34 + d0.y * 0.94, -d0.x * 0.94 + d0.y * 0.34);
+                gradEta += microAmp * (
+                    m1 * (g1 * cos(dot(m1, mp) * 2.73 - t * 5.2 + warp))
+                    + m2 * (g2 * 0.7 * cos(dot(m2, mp) * 6.98 - t * 8.3 + 1.7 + 1.7 * warp))
+                    + m3 * (g3 * 0.45 * cos(dot(m3, mp) * 16.98 - t * 12.6 + 4.1 + 1.7 * warp)));
+            }
+        }
+        float normalBlend = 1.0; // waves are already filtered per mode
         float mssCM = 0.003 + 0.00512 * max(wSpeed, 0.0);
-        float mssDeficit = max(mssCM - 0.0026, 0.0);
-        float unresolved = mix(0.35, 1.0, smoothstep(1.0, 40.0, fp));
-        oe_pbr.roughness = clamp(sqrt(max(mssDeficit * unresolved, 0.0004)), 0.03, 0.60);
-        oe_pbr.roughness = clamp(sqrt(oe_pbr.roughness * oe_pbr.roughness + fftMipVar), 0.03, 0.60);
+        float bs2 = breakScale * breakScale;
+        float mssSub = max(mssCM - oe_ocean_varAll * bs2, 0.001)
+            + oe_ocean_varLost * bs2 + fftMipVar;
+        oe_pbr.roughness = clamp(sqrt(sqrt(mssSub)), 0.05, 0.60);
         float fresnel = 0.0;
-        if (normalBlend > 0.001)
+        // Not gated: reflection/alpha below are not weighted by normalBlend,
+        // so a gate here cuts a hard line at fp ~100 m/pixel.
         {
             vec3 nTangent = normalize(vec3(-gradEta.x, -gradEta.y, 1.0));
             vec3 nView = normalize(oe_ocean_normalMatrix * nTangent);
             vp_Normal = normalize(mix(vp_Normal, nView, normalBlend));
 
             float dotEN = clamp(dot(V, nView), 0.0, 1.0);
-            fresnel = 0.0204 + 0.9796 * pow(1.0 - dotEN, 5.0);
-            float dotFlat = clamp(dot(V, U), 0.0, 1.0);
-            float fresnelMean = 0.0204 + 0.9796 * pow(1.0 - dotFlat, 5.0);
-            fresnel = mix(fresnel, fresnelMean, smoothstep(5.0, 40.0, fp));
+            float sv = sqrt(0.5 * mssSub);
+            fresnel = 0.0204 + 0.9796 * pow(1.0 - dotEN, 5.0 * exp(-2.69 * sv))
+                / (1.0 + 22.7 * pow(sv, 1.5));
             vec3 R = reflect(-V, nView);
             float skyF = clamp(dot(R, U) * 0.5 + 0.5, 0.0, 1.0);
-            vec3 envCol = mix(vec3(0.60, 0.74, 0.86), vec3(0.25, 0.46, 0.70), skyF);
+            vec3 envCol = mix(vec3(0.72, 0.82, 0.90), vec3(0.20, 0.42, 0.68),
+                pow(skyF, 0.65));
             if (oe_ocean_reflection > 0.5)
             {
                 vec4 rc = oe_ocean_reflectionMatrix * vec4(oe_ocean_viewPos, 1.0);
@@ -803,15 +994,17 @@ void oe_ocean_FS(inout vec4 color)
                 if (all(greaterThanEqual(ruv, vec2(0.0))) && all(lessThanEqual(ruv, vec2(1.0))))
                     envCol = texture(oe_ocean_reflectionTex, ruv).rgb;
             }
-            float breakup = oe_ocean_vnoiseP((pChop - wDisp * 1.7) * 0.02
-                + d0 * (t * 0.05 * max(wSpeed, 1.0)), vec2(126.0));
+            // Reflection variation tied to real wave slope, not value
+            // noise: the 50 m noise cells painted camouflage blotches
+            // unrelated to eta/gradEta (V81). Slope faces reflect more.
+            float slopeF = smoothstep(0.04, 0.30, length(gradEta));
             float detailScale = clamp(oe_ocean_detailStrength, 0.0, 1.0) / 0.35;
-            float fresnelDyn = fresnel * mix(1.0, mix(0.55, 1.15, breakup), detailScale);
+            float fresnelDyn = fresnel * mix(1.0, mix(0.90, 1.10, slopeF), detailScale * farDetail);
             color.rgb = mix(color.rgb, envCol, clamp(fresnelDyn, 0.0, 1.0));
-            color.a = max(color.a, waterMask * clamp(max(cover, fresnel), 0.0, 1.0) * oe_ocean_lodFade);
+            color.a = max(color.a, waterMask * clamp(max(cover, fresnel), 0.0, 1.0));
 
             vec2 ripUv = (pChop - wDisp * 0.9) * 0.36 + d0 * (t * 1.0);
-            float microVar = (oe_ocean_vnoiseP(ripUv, vec2(2262.0)) - 0.5) * 0.02 * detailScale;
+            float microVar = (oe_ocean_vnoiseP(ripUv, vec2(2262.0)) - 0.5) * 0.02 * detailScale * farDetail;
             oe_pbr.roughness = clamp(oe_pbr.roughness + microVar, 0.03, 0.60);
         }
 
@@ -845,8 +1038,8 @@ void oe_ocean_FS(inout vec4 color)
         }
 
         // SSS crest backlight (presentation)
-        float sss = clamp(eta / max(Hs, 0.01), 0.0, 1.0)
-            * pow(1.0 - clamp(dot(V, U), 0.0, 1.0), 2.0) * 0.18;
+        float sss = clamp(etaLong / max(Hs * 0.7, 0.01), 0.0, 1.0)
+            * pow(1.0 - clamp(dot(V, U), 0.0, 1.0), 2.0) * 0.08;
         color.rgb += vec3(0.10, 0.35, 0.32) * sss;
 
         // WHITECAP MODEL (Monahan coverage + slope gate + aging + lace)
@@ -874,7 +1067,8 @@ void oe_ocean_FS(inout vec4 color)
         float crestFoam = clamp(max(
             smoothstep(etaC, etaC + 0.5 * sigmaEta, eta) * slopeGate,
             agedFoam) * lambdaC * laceEdge, 0.0, 1.0)
-            * (1.0 - smoothstep(3500.0, 9000.0, oe_ocean_range));
+            ;
+        crestFoam = mix(crestFoam, W, smoothstep(10.0, 40.0, fp));
 
         // Near-shore foam
         float shoreFoam = 0.0;
@@ -898,8 +1092,11 @@ void oe_ocean_FS(inout vec4 color)
         float foam = clamp(crestFoam + shoreFoam, 0.0, 1.0) * waterMask;
         if (foam > 0.001)
         {
-            color.rgb = mix(color.rgb, vec3(0.94, 0.97, 0.98), foam * 0.82);
-            color.a = max(color.a, foam * 0.92 * oe_ocean_lodFade);
+            float foamTex = mix(0.86, 0.72 + 0.28 * oe_ocean_vnoiseP(
+                (pChop - wDisp * 0.35) * 0.55, vec2(3464.0)), farDetail);
+            color.rgb = mix(color.rgb, vec3(0.94, 0.97, 0.98),
+                clamp(foam * foamTex, 0.0, 1.0) * 0.85);
+            color.a = max(color.a, foam * 0.92);
             oe_pbr.roughness = mix(oe_pbr.roughness, 0.62, foam);
         }
 
@@ -907,17 +1104,24 @@ void oe_ocean_FS(inout vec4 color)
         float shoal = (oe_ocean_hasElev > 0.5 && depth > 0.0 && depth < 8.0)
             ? mix(1.35, 1.0, smoothstep(1.0, 8.0, depth))
             : 1.0;
-        float hNorm = clamp((eta / max(Hs * 0.5, 0.1)) * shoal, -1.0, 1.0)
-            * (1.0 - smoothstep(16.0, 160.0, fp));
-        color.rgb *= 1.0 + 0.16 * hNorm;
-        color.rgb = mix(color.rgb, vec3(0.18, 0.46, 0.44), max(hNorm, 0.0) * 0.20);
-        color.rgb = mix(color.rgb, vec3(0.02, 0.10, 0.18), max(-hNorm, 0.0) * 0.28);
+        // Crest/trough relief from swell etaLong (sigma ~0.17 Hs for
+        // bands 0-3, so 0.34 Hs ~ 2 sigma): luminance contrast up,
+        // turquoise/dark body-colour paint down -- full-eta paint at
+        // 0.20/0.28 was the camouflage (V81). Slope-facing term adds
+        // real face contrast along the propagation direction.
+        float hNorm = clamp((etaLong / max(Hs * 0.34, 0.1)) * shoal, -1.0, 1.0)
+            * (0.35 + 0.65 * (1.0 - smoothstep(30.0, 300.0, fp)));
+        float hShape = sign(hNorm) * pow(abs(hNorm), 1.4);
+        float face = clamp(-dot(gradEta, d0) * 2.2, -1.0, 1.0);
+        color.rgb *= 1.0 + 0.22 * hShape + 0.10 * face * farDetail;
+        color.rgb = mix(color.rgb, vec3(0.18, 0.46, 0.44), max(hShape, 0.0) * 0.06);
+        color.rgb = mix(color.rgb, vec3(0.02, 0.10, 0.18), max(-hShape, 0.0) * 0.10);
     }
 
     if (isUnderwater)
     {
         vec3 under = oe_ocean_underwaterEffects(color.rgb, oe_ocean_waveCoord, V, U, oe_ocean_range, oe_ocean_time);
-        color = vec4(under, clamp(waterMask * 0.92, 0.0, 1.0) * oe_ocean_lodFade);
+        color = vec4(under, clamp(waterMask * 0.92, 0.0, 1.0));
         oe_pbr.roughness = 0.35;
     }
 }

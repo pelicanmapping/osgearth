@@ -10,13 +10,20 @@
 #include <osgEarth/LayerReference>
 #include <osgEarth/URI>
 #include <osgEarth/TerrainResources>
+#include <osgEarth/WindLayer>
 #include <osgEarth/Color>
+#include <mutex>
+#include <memory>
+#include <osg/Texture2D>
+#include <osg/Matrix>
 
 namespace osgEarth
 {
     /**
-     * A Rex map layer that renders a simple ocean surface.
-     * This layer requires that the map include bathymetric data (ocean floor).
+     * A Rex map layer that renders an ocean surface with an analytical
+     * spectral wave model (eta and grad(eta)), finite-depth dispersion,
+     * Nyquist filtering, near-shore breaking/refraction, underwater optics,
+     * and optional dual-cascade CPU FFT wave synthesis (fft_mix > 0).
      */
     class OSGEARTH_EXPORT SimpleOceanLayer : public VisibleLayer
     {
@@ -24,15 +31,36 @@ namespace osgEarth
         class OSGEARTH_EXPORT Options : public VisibleLayer::Options {
         public:
             META_LayerOptions(osgEarth, Options, VisibleLayer::Options);
-            OE_OPTION(Color, color);
             OE_OPTION(float, maxAltitude);
+            OE_OPTION(float, seaLevel);
+            // When the map contains a WindLayer, wind velocity/displacement
+            // come from WindLayer; these options serve as fallback when absent.
+            OE_OPTION(float, windDirection);   // degrees clockwise from north (direction waves travel toward)
+            OE_OPTION(float, windSpeed);       // m/s
+            OE_OPTION(float, waveHeight);      // Hs at anchor wind U=12 m/s, meters (0 = flat); Hs(U)=waveHeight*(U/12)^2
+            OE_OPTION(float, swellWavelength); // peak wavelength Lp at anchor wind U=12 m/s, meters
+            OE_OPTION(unsigned, minLevel);     // first tile LOD the ocean material applies to
+            OE_OPTION(unsigned, maxLevel);     // last tile LOD the ocean material applies to
+            OE_OPTION(float, depth);           // water depth for finite-depth dispersion, meters
+            OE_OPTION(bool, choppy);           // choppy horizontal displacement on/off
+            OE_OPTION(float, choppyFactor);    // choppiness coupling factor
+            OE_OPTION(float, crestFoamHeight); // foam eta threshold override, meters; 0 = Monahan automatic
+            OE_OPTION(float, fetch);           // wind fetch, meters; 0 = PM anchored, >0 = JONSWAP fetch-limited Hs/Lp
+            OE_OPTION(float, shoreWidth);      // near-shore transition depth, meters
+            OE_OPTION(float, detailStrength);  // presentation micro-detail [0,1]; 0.35 = physics10 amount
+            OE_OPTION(bool, growthLag);        // duration-limited sea-state lag on wind change
+            OE_OPTION(float, fftMix);          // FFT variance fraction [0,1]; 0 = V34 analytic only (default)
+            OE_OPTION(unsigned, fftResolution);// FFT grid N per cascade, power of two [16,128] (default 64)
+            OE_OPTION(float, fftChoppy);       // Tessendorf lambda for FFT field [0,2.5] (default 1)
+            // Deprecated compatibility options from the original layer.
+            OE_OPTION(Color, color);
             OE_OPTION_LAYER(ImageLayer, maskLayer);
             OE_OPTION(bool, useBathymetry);
             OE_OPTION(URI, textureURI);
             OE_OPTION(unsigned, textureLOD);
-            OE_OPTION(float, seaLevel);
             OE_OPTION_REFPTR(osg::Image, surfaceImage);
-            virtual Config getConfig() const;
+
+            virtual Config getConfig() const override;
         private:
             void fromConfig(const Config& conf);
         };
@@ -41,66 +69,177 @@ namespace osgEarth
         META_Layer(osgEarth, SimpleOceanLayer, Options, VisibleLayer, ocean);
 
     public:
-
-        //! Ocean surface color (including transparency in the alpha channel)
+        //! Deprecated: base water color; alpha is ignored by the spectral model.
         void setColor(const Color& color);
         const Color& getColor() const;
-
-        //! Maximum altitude at which the ocean layer is visible
-        void setMaxAltitude(const float& altitude_m);
-        const float& getMaxAltitude() const;
-
-        //! Sets a masking layer, or pass NULL to clear the masking layer
+        //! Deprecated compatibility API; mask/texture/bathymetry switches are no-ops.
         void setMaskLayer(ImageLayer* layer);
         ImageLayer* getMaskLayer() const;
+        void setUseBathymetry(const bool& value);
+        const bool& getUseBathymetry() const;
+        void setSurfaceImage(osg::Image* value);
+        void setSurfaceTextureLOD(const unsigned& value);
+        const unsigned& getSurfaceTextureLOD() const;
+
+        //! Maximum camera altitude (above seaLevel) at which the ocean layer is visible
+        void setMaxAltitude(const float& altitude_m);
+        const float& getMaxAltitude() const;
 
         //! Sea level (meters above the ellipsoid)
         void setSeaLevel(const float& seaLevel);
         const float& getSeaLevel() const;
 
-        //! Whether to sample the terrain bathymetry and only draw the ocean
-        //! where the elevation is negative (default = true)
-        void setUseBathymetry(const bool& value);
-        const bool& getUseBathymetry() const;
+        //! Wind direction waves travel toward, degrees clockwise from north
+        void setWindDirection(const float& degrees);
+        const float& getWindDirection() const;
 
-        //! Surface texture to apply. Call this before adding to the map or 
-        //! opening the layer.
-        void setSurfaceImage(osg::Image* value);
+        //! Wind speed in m/s
+        void setWindSpeed(const float& mps);
+        const float& getWindSpeed() const;
 
-        //! LOD at which to apply surface texture 1:1 (default = 13)
-        void setSurfaceTextureLOD(const unsigned& value);
-        const unsigned& getSurfaceTextureLOD() const;
+        //! Hs at anchor wind U=12 m/s in meters (0 disables waves); Hs(U)=value*(U/12)^2
+        void setWaveHeight(const float& meters);
+        const float& getWaveHeight() const;
+
+        //! Dominant swell wavelength in meters (at reference wind)
+        void setSwellWavelength(const float& meters);
+        const float& getSwellWavelength() const;
+
+        //! Water depth (meters) for finite-depth dispersion
+        void setDepth(const float& meters);
+        const float& getDepth() const;
+
+        //! Choppy horizontal displacement on/off
+        void setChoppy(const bool& value);
+        const bool& getChoppy() const;
+
+        //! Choppy horizontal displacement factor
+        void setChoppyFactor(const float& value);
+        const float& getChoppyFactor() const;
+
+        //! Foam eta threshold override (meters); 0 = Monahan automatic
+        void setCrestFoamHeight(const float& meters);
+        const float& getCrestFoamHeight() const;
+
+        //! Wind fetch distance (meters); 0 = PM, >0 = JONSWAP fetch limit
+        void setFetch(const float& meters);
+        const float& getFetch() const;
+
+        //! Near-shore transition depth (meters)
+        void setShoreWidth(const float& meters);
+        const float& getShoreWidth() const;
+
+        //! Presentation micro-detail scale [0,1]; 0.35 preserves the
+        //! physics10 roughness/breakup amount, 0 removes that variation.
+        void setDetailStrength(const float& value);
+        const float& getDetailStrength() const;
+
+        //! Duration-limited growth lag on/off (default on)
+        void setGrowthLag(const bool& value);
+        const bool& getGrowthLag() const;
+
+        //! Optional FFT sea (physics35): fraction of wave variance carried
+        //! by two CPU FFT cascades. Default 0 preserves V34 exactly.
+        //! Enable in XML before the layer is prepared for rendering so
+        //! texture units can be reserved; toggling 0..mix afterwards works.
+        void setFftMix(const float& value);
+        const float& getFftMix() const;
+        void setFftResolution(const unsigned& value);
+        const unsigned& getFftResolution() const;
+        void setFftChoppy(const float& value);
+        const float& getFftChoppy() const;
+
+        //! Tile LOD range over which the ocean material applies
+        void setMinLevel(const unsigned& value);
+        const unsigned& getMinLevel() const;
+        void setMaxLevel(const unsigned& value);
+        const unsigned& getMaxLevel() const;
+
+        //! Effective directional wind velocity in east/north m/s (temporally smoothed)
+        osg::Vec2d getWindVelocity() const;
+
+        //! Wind-driven surface displacement in meters
+        osg::Vec2d getWindDisplacement(double simulationTime) const;
+
+        //! App-side planar reflection hook (opt-in, default off).
+        //! App renders mirrored-camera RTT each frame and passes the
+        //! texture plus matrix mapping view-space position to
+        //! reflection clip space: bias*proj*viewMirror*inverse(view).
+        //! Pass nullptr texture to disable (env gradient fallback).
+        void setReflectionTexture(osg::Texture2D* tex, const osg::Matrix& viewToReflectionClip);
+
+        //! Aircraft shadow/mirror blob (opt-in, default off).
+        //! waveCoord = aircraft ground position in waveCoord metres
+        //! (same wrapped space as getSurfaceHeightAt), altitude m
+        //! above sea, headingDeg clockwise from north, strength 0..1.
+        //! strength 0 disables.
+        void setAircraftShadow(const osg::Vec2d& waveCoord, double altitude,
+            double headingDeg, double strength);
+
+        //! Analytic + optional FFT surface height (m above seaLevel) and unit normal
+        //! (east,north,up) at waveCoord metres (x=east,y=north, wrapped
+        //! period 64*20037508/2^waveLOD m), t seconds on layer clock.
+        //! NOTE: when the FFT field is active the FFT part is the field of the last
+        //! rendered frame, so the analytic part is evaluated at that same layer time
+        //! (the `t` argument is then ignored) to keep both parts coherent with what
+        //! is drawn. With fft_mix = 0, `t` is honoured as before.
+        double getSurfaceHeightAt(double x, double y, double t, osg::Vec3d* normal) const;
+
+        //! Layer clock (seconds, wrapped at 3600) of the last rendered frame: pass this
+        //! as `t` to getSurfaceHeightAt() to match the GPU exactly.
+        double getLayerTime() const;
 
     public: // Layer
-
-        /** callback that ensures proper culling */
         void modifyTileBoundingBox(const TileKey& key, osg::BoundingBox& box) const override;
 
     protected: // Layer
-
         virtual void init() override;
-
         virtual Status openImplementation() override;
-
         virtual void addedToMap(const class Map*) override;
-
         virtual void removedFromMap(const class Map*) override;
-
         virtual void prepareForRendering(TerrainEngine* engine) override;
-
+        void updateMaskLayer();
+        bool _shaderLoaded = false;
         virtual Config getConfig() const override;
 
-    protected:
+        //! Single per-frame synchronization point during cull: updates time,
+        //! wind velocity/displacement, sea state (Hs, Lp), FFT cascades, and
+        //! per-camera altitude once per frame.
+        virtual osg::StateSet* getSharedStateSet(osg::NodeVisitor* nv) const override;
 
-        virtual ~SimpleOceanLayer() { }
+    protected:
+        virtual ~SimpleOceanLayer();
 
     private:
+        void syncUniformsFromOptions();
+        void bindWindLayer(const Map* map) const;
+        osg::Vec2d computeRawWindVelocity() const;
+        osg::Vec2d updateSmoothedWind(double nowSec) const;
+        void updateSeaStateLocked(double nowSec, double windSpeed, osg::StateSet* ss) const;
+        void bindReflectionUnit() const; // (re)binds the reflection texture to its reserved unit
 
-        TextureImageUnitReservation _texReservation;
+        mutable osg::observer_ptr<WindLayer> _windLayer;
+        mutable const Map* _map = nullptr;
 
-        void updateMaskLayer();
+        mutable std::recursive_mutex _windMutex;
+        mutable unsigned int _lastWindFrame = 0xFFFFFFFFu;
+        mutable double _lastFrameTimeSec = 0.0; // real clock of the last hook run
+        mutable osg::Vec2d _smoothedWindVel = osg::Vec2d(0.0, 0.0);
+        mutable osg::Vec2d _integratedDisp = osg::Vec2d(0.0, 0.0);
+        mutable bool _hasSmoothedWind = false;
+        mutable double _lastWindUpdateTime = -1.0;
+
+        struct CameraStates;
+        mutable std::shared_ptr<CameraStates> _cams;
+        struct FftRuntime;
+        mutable std::shared_ptr<FftRuntime> _fft;
+
+        mutable double _waveLOD = 13.0;
+        mutable bool _hasSeaState = false;
+        mutable double _seaHs = 0.0;
+        mutable double _seaLp = 0.0;
+        mutable double _lastGrowthTime = -1.0;
     };
-    
 }
 
 #endif // OSGEARTH_UTIL_SIMPLE_OCEAN_LAYER

@@ -35,7 +35,6 @@ usage(const char* name, const std::string& error)
 struct App
 {
     osg::ref_ptr<MapNode> mapNode;
-    const Map* map;
     osg::ref_ptr<OGRFeatureSource> input;
     osg::ref_ptr<OGRFeatureSource> output;
     Threading::Mutexed<std::queue<FeatureList*> > outputQueue;
@@ -101,7 +100,7 @@ struct App
             Feature* f = cursor->nextFeature();
             GeoExtent e = f->getExtent();
 
-            ElevationSample sample = map->getElevationPool()->getSample(
+            ElevationSample sample = mapNode->getMap()->getElevationPool()->getSample(
                 e.getCentroid(),
                 &workingSet);
             

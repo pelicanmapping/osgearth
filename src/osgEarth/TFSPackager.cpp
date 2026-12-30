@@ -116,7 +116,6 @@ namespace
           virtual void traverse( FeatureTile* tile)
           {        
               if (_added && _cropMethod != CropFilter::METHOD_CROP_TO_EXTENT) return;
-              if (!_feature.valid() || !_feature->getSRS() || !_feature->getGeometry()) return;
 
               bool traverse = true;
 

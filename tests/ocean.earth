@@ -3,19 +3,36 @@ osgEarth Sample - Simple Ocean with surface texture
 -->
 <map name="Demo: Ocean layer (use --sky)">
 
-    <xi:include href="readymap_imagery.xml"/>
-    <xi:include href="readymap_elevation.xml"/>
+    <TMSImage name="ReadyMap Imagery">
+        <url>https://readymap.org/readymap/tiles/1.0.0/7/</url>
+    </TMSImage>
+    <TMSElevation name="ReadyMap Elevation">
+        <url>https://readymap.org/readymap/tiles/1.0.0/116/</url>
+        <vdatum>egm96</vdatum>
+    </TMSElevation>
 
-    <Ocean>
-        <texture>../data/textures/water_modulate.png</texture>
-        <texture_lod>13</texture_lod>
-        <use_bathymetry>false</use_bathymetry>
-        <mask_layer>ocean_mask</mask_layer>        
-    </Ocean>
-    
     <TMSImage name="ocean_mask" shared="true" visible="false">
         <url>https://readymap.org/readymap/tiles/1.0.0/2/</url>
+        <shared_sampler>ocean_mask</shared_sampler>
+        <shared_matrix>ocean_mask_matrix</shared_matrix>
     </TMSImage>
+
+    <Ocean>
+        <wave_height>2.5</wave_height>
+        <swell_wavelength>132</swell_wavelength>
+        <min_level>10</min_level>
+        <max_level>19</max_level>
+        <choppy>true</choppy>
+        <choppy_factor>1.0</choppy_factor>
+        <crest_foam_height>0</crest_foam_height>
+        <shore_width>6</shore_width>
+        <detail_strength>0.35</detail_strength>
+        <fft_mix>0.5</fft_mix>
+        <fft_resolution>64</fft_resolution>
+        <mask_layer>ocean_mask</mask_layer>
+        <fft_choppy>1.0</fft_choppy>
+    </Ocean>
+    
 
     <Viewpoints>
         <viewpoint name="San Clemente">

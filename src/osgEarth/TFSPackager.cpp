@@ -98,7 +98,8 @@ namespace
     class AddFeatureVisitor : public FeatureTileVisitor
     {
     public:
-        AddFeatureVisitor( Feature* feature, int maxFeatures, int firstLevel, int maxLevel, CropFilter::Method cropMethod):
+        AddFeatureVisitor( Feature* feature, int maxFeatures, int firstLevel, int maxLevel,
+              CropFilter::Method cropMethod, const FeatureProfile* featureProfile):
           _feature( feature ),
               _maxFeatures( maxFeatures ),      
               _maxLevel( maxLevel ),
@@ -106,7 +107,8 @@ namespace
               _added(false),
               _numAdded( 0 ),
               _levelAdded(-1),
-              _cropMethod( cropMethod )
+              _cropMethod( cropMethod ),
+              _featureProfile( featureProfile )
           {
 
           }
@@ -114,6 +116,7 @@ namespace
           virtual void traverse( FeatureTile* tile)
           {        
               if (_added && _cropMethod != CropFilter::METHOD_CROP_TO_EXTENT) return;
+              if (!_feature.valid() || !_feature->getSRS() || !_feature->getGeometry()) return;
 
               bool traverse = true;
 
@@ -146,6 +149,7 @@ namespace
 
                           CropFilter cropFilter(_cropMethod);
                           FilterContext context;
+                          context.setFeatureProfile(_featureProfile.get());
                           context.setWorkingExtent(tile->getExtent());
                           cropFilter.push( features, context );
 
@@ -185,7 +189,7 @@ namespace
 
           CropFilter::Method _cropMethod;
 
-
+          osg::ref_ptr< const FeatureProfile > _featureProfile;
 
           osg::ref_ptr< Feature > _feature;
     };
@@ -195,11 +199,14 @@ namespace
     class WriteFeaturesVisitor : public FeatureTileVisitor
     {
     public:
-        WriteFeaturesVisitor(FeatureSource* features, const std::string& dest, CropFilter::Method cropMethod, const SpatialReference* srs):
+        WriteFeaturesVisitor(FeatureSource* features, const std::string& dest,
+              CropFilter::Method cropMethod, const SpatialReference* srs,
+              const FeatureProfile* featureProfile):
           _dest( dest ),
               _features( features ),
               _cropMethod( cropMethod ),
-              _srs( srs )
+              _srs( srs ),
+              _featureProfile( featureProfile )
           {
 
           }
@@ -232,6 +239,7 @@ namespace
                   //Need to do the cropping again since these are brand new features coming from the feature source.
                   CropFilter cropFilter(_cropMethod);
                   FilterContext context;
+                  context.setFeatureProfile(_featureProfile.get());
                   context.setWorkingExtent(tile->getExtent());
                   cropFilter.push( features, context );
 
@@ -265,6 +273,7 @@ namespace
           std::string _dest;      
           CropFilter::Method _cropMethod;
           osg::ref_ptr< const SpatialReference > _srs;
+          osg::ref_ptr< const FeatureProfile > _featureProfile;
     };
 }
 
@@ -301,6 +310,8 @@ TFSPackager::package( FeatureSource* features, const std::string& destination, c
     //Transform to lat/lon extents
     GeoExtent extent = srsExtent.transform( _srs.get() );
 
+    osg::ref_ptr< const FeatureProfile > featureProfile = new FeatureProfile(extent);
+
     osg::ref_ptr< const osgEarth::Profile > profile = osgEarth::Profile::create(extent.getSRS(), extent.xMin(), extent.yMin(), extent.xMax(), extent.yMax(), 1, 1);
 
 
@@ -328,7 +339,7 @@ TFSPackager::package( FeatureSource* features, const std::string& destination, c
         if (feature->getGeometry() && feature->getGeometry()->getBounds().valid() && feature->getGeometry()->isValid())
         {
 
-            AddFeatureVisitor v(feature.get(), _maxFeatures, _firstLevel, _maxLevel, _method);
+            AddFeatureVisitor v(feature.get(), _maxFeatures, _firstLevel, _maxLevel, _method, featureProfile.get());
             root->accept( &v );
             if (!v._added)
             {
@@ -362,7 +373,7 @@ TFSPackager::package( FeatureSource* features, const std::string& destination, c
     }
 #endif
 
-    WriteFeaturesVisitor write(features, destination, _method, _srs.get());
+    WriteFeaturesVisitor write(features, destination, _method, _srs.get(), featureProfile.get());
     root->accept( &write );
 
     //Write out the meta doc

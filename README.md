@@ -97,7 +97,7 @@ To build osgEarth yourself, [follow the instructions here](https://docs.osgearth
 
 * [Documentation](http://docs.osgearth.org/en/latest/) 
 * [Gallery](https://www.pelicanmapping.com/home-1/opensource) 
-* [Custom Software Development](https://www.pelicanmapping.com/software)
+* [Custom Software Development](https://www.pelicanmapping.com/home-1/software)
 
 ---
 © Copyright [Pelican Mapping](http://pelicanmapping.com)
